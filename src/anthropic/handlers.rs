@@ -3787,6 +3787,21 @@ mod tests {
     }
 
     #[test]
+    fn non_stream_thinking_only_preserves_type_and_signature_when_enabled() {
+        let content = build_non_stream_content(
+            true,
+            String::new(),
+            "native reasoning".into(),
+            Some("real-signature".into()),
+            Vec::new(),
+        );
+        assert_eq!(content, vec![json!({
+            "type": "thinking", "thinking": "native reasoning",
+            "signature": "real-signature"
+        })]);
+    }
+
+    #[test]
     fn dynamic_models_do_not_synthesize_claude_thinking_alias() {
         let models = aggregate_available_models(vec![UpstreamModel {
             model_id: "claude-opus-5".to_string(),

@@ -1660,8 +1660,6 @@ pub struct StreamContext {
     native_stop_reason: Option<String>,
     /// contextUsageEvent 报告上下文用量达到 100%。
     context_window_full: bool,
-    /// 是否已经发出过非空白正文（L9 判定用）。
-    visible_text_emitted: bool,
 }
 
 impl StreamContext {
@@ -1759,7 +1757,6 @@ impl StreamContext {
             tool_use_xml_filter: ToolUseXmlLeakFilter::default(),
             native_stop_reason: None,
             context_window_full: false,
-            visible_text_emitted: false,
         }
     }
 
@@ -2244,10 +2241,6 @@ impl StreamContext {
             return events;
         }
         let text: &str = &kept;
-
-        if !text.trim().is_empty() {
-            self.visible_text_emitted = true;
-        }
 
         // 如果当前 text_block_index 指向的块已经被关闭（例如 tool_use 开始时自动 stop），
         // 则丢弃该索引并创建新的文本块继续输出，避免 delta 被状态机拒绝导致“吞字”。
