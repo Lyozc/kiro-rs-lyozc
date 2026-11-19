@@ -112,6 +112,8 @@ pub struct CacheUsage {
     /// 固定上报的 `input_tokens` 快照；0 表示按真实拆分上报。
     /// 非 0 时先从原总量预留 input，其余全部分配到缓存创建与读取。
     pub reported_input_tokens: u32,
+    /// Report all input as ordinary input, overriding fixed input and cache ratios.
+    pub report_without_cache: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,7 +142,8 @@ impl CacheUsage {
     }
 
     pub fn has_reporting_policy(&self) -> bool {
-        self.reported_input_tokens > 0
+        self.report_without_cache
+            || self.reported_input_tokens > 0
             || self.read_target_percent.is_some()
             || self.read_limit_percent.is_some()
     }
@@ -150,6 +153,9 @@ impl CacheUsage {
     /// The same idempotent policy applies to provider snapshots and local estimates.
     fn reported_split(&self, input: i32, creation: i32, read: i32) -> (i32, i32, i32) {
         let total = i64::from(input.max(0)) + i64::from(creation.max(0)) + i64::from(read.max(0));
+        if self.report_without_cache {
+            return (total.min(i64::from(i32::MAX)) as i32, 0, 0);
+        }
         let input = if self.reported_input_tokens > 0 {
             i64::from(self.reported_input_tokens).min(total)
         } else {

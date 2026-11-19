@@ -130,8 +130,7 @@ impl AppState {
         self
     }
 
-    /// 返回该 Key 应使用的缓存计量器。Key 关闭了缓存计量模拟时返回 `None`，
-    /// 调用方据此按无缓存上报：输入全部计入 `input_tokens`，不读写 CacheMeter。
+    /// 仅为参与本地缓存模拟的 Key 提供 CacheMeter。
     pub fn cache_meter_for_key(&self, key_id: u64) -> Option<SharedCacheMeter> {
         let enabled = self
             .client_keys
@@ -146,6 +145,12 @@ impl AppState {
 
     /// Snapshot the reporting policy once for this request; disabled metering keeps native usage.
     pub(crate) fn cache_reporting_policy_for_key(&self, key_id: u64) -> super::cache_metering::CacheUsage {
+        if self.client_keys.as_ref().is_some_and(|keys| keys.report_without_cache(key_id)) {
+            return super::cache_metering::CacheUsage {
+                report_without_cache: true,
+                ..Default::default()
+            };
+        }
         let enabled = self.cache_meter_for_key(key_id).is_some_and(|cache| cache.is_enabled());
         if !enabled { return super::cache_metering::CacheUsage::default(); }
         super::cache_metering::CacheUsage::default()
@@ -162,6 +167,9 @@ impl AppState {
         // Internal calls are aggregated before the outer request reserves its input.
         let policy = if self.usage_capture.is_some() { super::cache_metering::CacheUsage::default() }
             else { self.cache_reporting_policy_for_key(key_id) };
+        if policy.report_without_cache {
+            return policy;
+        }
         let usage = match self.cache_meter_for_key(key_id) {
             Some(cache) => super::cache_metering::compute_cache_usage(&cache, request, key_id).await,
             None => super::cache_metering::CacheUsage::default(),

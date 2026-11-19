@@ -6,7 +6,7 @@ const BUCKETS = [
   {
     key: 'adjusted',
     label: '已调整',
-    hint: '应用了固定输入、缓存读取目标或上限；可能基于上游精确用量或本地估算',
+    hint: '应用了固定输入、缓存比例或无缓存模式；可能基于上游精确用量或本地估算',
     cls: 'bg-violet-500',
     local: true,
   },
@@ -108,7 +108,7 @@ export function UsageSourceBreakdown() {
       </dl>
 
       <p className="text-[11px] leading-relaxed text-muted-foreground">
-        「已调整」表示应用了固定输入或缓存比例策略，上游精确用量也可以属于这一类。
+        「已调整」表示应用了固定输入、缓存比例或无缓存模式，上游精确用量也可以属于这一类。
         「本地估算」按请求前缀估计自然命中，「上游真值」未经过上报调整。
         历史记录沿用当时的来源标记，不能用于推断当前配置是否生效。
       </p>

@@ -626,6 +626,7 @@ export interface ClientKeyItem {
   isSystem: boolean
   /** 是否做本地缓存计量模拟；false 时输入全部计入 input_tokens，缓存两项为 0 */
   cacheMetering: boolean
+  reportWithoutCache: boolean
   /** 模拟缓存读取占总输入的百分比上限；null/缺省表示不额外限制。 */
   cacheReadLimitPercent?: number | null
   /** 固定的模拟缓存读取目标占比；null/缺省表示按自然命中率。设置后覆盖上限。 */
@@ -658,6 +659,7 @@ export interface CreateClientKeyRequest {
   maxCredits?: number
   /** 是否做本地缓存计量模拟（可选，不传表示开启） */
   cacheMetering?: boolean
+  reportWithoutCache?: boolean
   cacheReadLimitPercent?: number | null
   cacheReadTargetPercent?: number | null
   billingMode?: ClientKeyBillingMode
@@ -678,6 +680,7 @@ export interface UpdateClientKeyRequest {
   group?: string
   /** 是否做本地缓存计量模拟（不传表示不修改） */
   cacheMetering?: boolean
+  reportWithoutCache?: boolean
   /** 不传保持设置；null 清除上限。 */
   cacheReadLimitPercent?: number | null
   /** 不传保持设置；null 清除目标。 */

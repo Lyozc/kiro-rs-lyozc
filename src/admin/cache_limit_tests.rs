@@ -62,7 +62,7 @@ async fn cache_read_limit_api_validates_before_mutation_and_distinguishes_null_f
     let created: Value = client
         .post(&base)
         .header("x-api-key", "fixture-admin")
-        .json(&json!({"name":"bounded","cacheReadLimitPercent":60}))
+        .json(&json!({"name":"bounded","cacheReadLimitPercent":60,"reportWithoutCache":true}))
         .send()
         .await
         .unwrap()
@@ -71,6 +71,8 @@ async fn cache_read_limit_api_validates_before_mutation_and_distinguishes_null_f
         .unwrap();
     let id = created["id"].as_u64().unwrap();
     let url = format!("{base}/{id}");
+    assert!(keys.report_without_cache(id));
+    assert!(!keys.cache_metering_enabled(id));
     assert_eq!(keys.cache_read_limit_percent(id), Some(60));
     for patch in [
         json!({"name":"renamed"}),
@@ -88,6 +90,7 @@ async fn cache_read_limit_api_validates_before_mutation_and_distinguishes_null_f
                 .is_success()
         );
         assert_eq!(keys.cache_read_limit_percent(id), Some(60));
+        assert!(keys.report_without_cache(id), "Omitted mode must not overwrite it");
     }
     let invalid = client
         .put(&url)
@@ -126,6 +129,7 @@ async fn cache_read_limit_api_validates_before_mutation_and_distinguishes_null_f
             .await
             .unwrap();
         assert_eq!(listed["keys"][0]["cacheReadLimitPercent"], json!(expected));
+        assert_eq!(listed["keys"][0]["reportWithoutCache"], true);
     }
     let response = client.put(&url)
         .header("x-api-key", "fixture-admin")
@@ -152,5 +156,16 @@ async fn cache_read_limit_api_validates_before_mutation_and_distinguishes_null_f
         assert_eq!(row.max_calls, Some(7));
         assert_eq!(row.cache_read_limit_percent, Some(60));
     }
+    let response = client
+        .put(&url)
+        .header("x-api-key", "fixture-admin")
+        .json(&json!({"reportWithoutCache":false,"cacheMetering":true}))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    assert!(!keys.report_without_cache(id));
+    assert!(keys.cache_metering_enabled(id));
+    assert_eq!(keys.cache_read_limit_percent(id), Some(60));
     drop(server);
 }

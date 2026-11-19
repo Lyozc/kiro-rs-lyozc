@@ -395,3 +395,65 @@ async fn reporting_policy_global_switch_restores_native_usage_and_request_snapsh
         assert_eq!(usage["output_tokens"], 17);
     }
 }
+
+#[tokio::test]
+async fn no_cache_key_reports_all_provider_input_with_zero_cache_across_routes() {
+    for endpoint in ["messages", "cc", "chat", "responses"] {
+        for streaming in [false, true] {
+            let fixture = fixture(Mode::CachedUsage).await;
+            let keys = Arc::new(ClientKeyManager::new());
+            let key = keys.create("no-cache".into(), None, None);
+            keys.set_report_without_cache(key.id, true);
+            keys.set_cache_read_target_percent(key.id, Some(80));
+            let meter = Arc::new(CacheMeter::new(None));
+            // Both streaming modes must keep this Key's explicit policy even
+            // when the global simulation switch is off.
+            meter.set_enabled(!streaming);
+            let state = fixture
+                .state
+                .clone()
+                .with_usage(Some(keys.clone()), None, None)
+                .with_cache_meter(Some(meter));
+            assert!(state.cache_meter_for_key(key.id).is_none());
+            let usage = api_usage(
+                request_with_key(
+                    state,
+                    endpoint,
+                    streaming,
+                    KeyContext {
+                        key_id: key.id,
+                        group: None,
+                        key_source: TraceKeySource::ClientKey,
+                        client_ip: None,
+                    },
+                )
+                .await,
+                streaming,
+            )
+            .await;
+            match endpoint {
+                "chat" => {
+                    assert_eq!(usage["prompt_tokens"], 18_228);
+                    assert_eq!(usage["completion_tokens"], 17);
+                    assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 0);
+                }
+                "responses" => {
+                    assert_eq!(usage["input_tokens"], 18_228);
+                    assert_eq!(usage["output_tokens"], 17);
+                    assert_eq!(usage["input_tokens_details"]["cached_tokens"], 0);
+                }
+                _ => {
+                    assert_eq!(usage["input_tokens"], 18_228);
+                    assert_eq!(usage["output_tokens"], 17);
+                    assert_eq!(usage["cache_read_input_tokens"], 0);
+                    assert_eq!(usage["cache_creation_input_tokens"], 0);
+                }
+            }
+            let stored = &keys.list()[0];
+            assert_eq!(stored.total_input_tokens, 18_228);
+            assert_eq!(stored.total_output_tokens, 17);
+            assert_eq!(stored.total_cache_read_tokens, 0);
+            assert_eq!(stored.total_cache_creation_tokens, 0);
+        }
+    }
+}

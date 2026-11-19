@@ -1243,6 +1243,7 @@ fn key_to_item(k: &super::client_keys::ClientKey) -> ClientKeyItem {
         group: k.group.clone(),
         is_system: k.is_system,
         cache_metering: k.cache_metering,
+        report_without_cache: k.report_without_cache,
         cache_read_limit_percent: k.cache_read_limit_percent,
         cache_read_target_percent: k.cache_read_target_percent,
     }
@@ -1439,6 +1440,9 @@ pub async fn create_client_key(
         state.client_keys.set_max_credits(entry.id, Some(v));
     }
     // 新 Key 默认开启缓存计量模拟，只在显式关闭时写入
+    if payload.report_without_cache == Some(true) {
+        state.client_keys.set_report_without_cache(entry.id, true);
+    }
     if payload.cache_metering == Some(false) {
         state.client_keys.set_cache_metering(entry.id, false);
     }
@@ -1586,6 +1590,9 @@ pub async fn update_client_key(
             payload.billing_mode.map(|mode| (mode, payload.max_calls)),
         )
     {
+        if let Some(enabled) = payload.report_without_cache {
+            state.client_keys.set_report_without_cache(id, enabled);
+        }
         if let Some(enabled) = payload.cache_metering {
             state.client_keys.set_cache_metering(id, enabled);
         }

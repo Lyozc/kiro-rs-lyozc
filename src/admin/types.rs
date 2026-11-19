@@ -1350,6 +1350,7 @@ pub struct ClientKeyItem {
     pub is_system: bool,
     /// 是否对该 Key 做本地缓存计量模拟；false 时输入全部计入 input_tokens
     pub cache_metering: bool,
+    pub report_without_cache: bool,
     pub cache_read_limit_percent: Option<u8>,
     pub cache_read_target_percent: Option<u8>,
 }
@@ -1442,6 +1443,9 @@ pub struct CreateClientKeyRequest {
     /// 是否做本地缓存计量模拟（可选；省略表示开启）
     #[serde(default)]
     pub cache_metering: Option<bool>,
+    /// 无缓存上报：缓存读写并入普通输入。省略时不更改现有设置。
+    #[serde(default)]
+    pub report_without_cache: Option<bool>,
     /// 模拟缓存读取上限，整数 0..=100；省略或 null 表示不额外限制。
     #[serde(default)]
     pub cache_read_limit_percent: Option<u8>,
@@ -1476,6 +1480,9 @@ pub struct UpdateClientKeyRequest {
     /// 是否做本地缓存计量模拟；省略表示不修改
     #[serde(default)]
     pub cache_metering: Option<bool>,
+    /// 无缓存上报：缓存读写并入普通输入。省略时不更改现有设置。
+    #[serde(default)]
+    pub report_without_cache: Option<bool>,
     /// 省略保留原设置；null 清除上限；整数 0..=100 设置百分比。
     #[serde(default, deserialize_with = "deserialize_cache_read_limit_patch")]
     pub cache_read_limit_percent: Option<Option<u8>>,

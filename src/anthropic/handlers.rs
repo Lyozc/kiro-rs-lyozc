@@ -177,7 +177,7 @@ pub(crate) enum UsageSource {
     /// 错误早退等无用量场景
     #[default]
     Unknown,
-    /// 已应用固定输入或缓存比例上报策略。
+    /// 已应用固定输入、缓存比例或无缓存上报策略。
     Adjusted,
     /// 上游 metadataEvent.tokenUsage
     Provider,

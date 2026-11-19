@@ -79,11 +79,14 @@ pub struct ClientKey {
     pub is_system: bool,
     /// 是否对该 Key 做本地 prompt cache 计量模拟。
     ///
-    /// 关闭后该 Key 的请求不读写 CacheMeter，输入全部计入 `input_tokens`、缓存两项为 0；
-    /// 上游下发的真实用量仍原样上报。仅在全局 `cacheMeteringEnabled` 开启时有区别。
+    /// 关闭后该 Key 的请求不读写 CacheMeter，默认保留上游用量；
+    /// `report_without_cache` 单独控制是否把缓存读写合并到普通输入。
     /// 老数据无此字段，默认开启。
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub cache_metering: bool,
+    /// 把上游缓存读写并入普通输入，并跳过本地缓存计量。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub report_without_cache: bool,
     /// 缓存读取占 creation + read 的百分比上限；None 表示不额外限制。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_read_limit_percent: Option<u8>,
@@ -232,6 +235,7 @@ impl ClientKeyManager {
             group: group.filter(|g| !g.trim().is_empty()),
             is_system: false,
             cache_metering: true,
+            report_without_cache: false,
             cache_read_limit_percent: None,
             cache_read_target_percent: None,
         };
@@ -282,6 +286,7 @@ impl ClientKeyManager {
                     group: None,
                     is_system: true,
                     cache_metering: true,
+                    report_without_cache: false,
                     cache_read_limit_percent: None,
                     cache_read_target_percent: None,
                 },
@@ -376,8 +381,26 @@ impl ClientKeyManager {
             .read()
             .entries
             .get(&id)
-            .map(|e| e.cache_metering)
+            .map(|e| e.cache_metering && !e.report_without_cache)
             .unwrap_or(true)
+    }
+
+    pub fn set_report_without_cache(&self, id: u64, enabled: bool) -> bool {
+        let mut inner = self.inner.write();
+        let Some(entry) = inner.entries.get_mut(&id) else {
+            return false;
+        };
+        entry.report_without_cache = enabled;
+        self.save_locked(&inner);
+        true
+    }
+
+    pub fn report_without_cache(&self, id: u64) -> bool {
+        self.inner
+            .read()
+            .entries
+            .get(&id)
+            .is_some_and(|entry| entry.report_without_cache)
     }
 
     pub fn set_cache_read_limit_percent(&self, id: u64, limit: Option<u8>) -> bool {

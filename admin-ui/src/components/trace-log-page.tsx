@@ -351,7 +351,7 @@ function UsageSourceBadge({ source }: { source?: UsageSource | null }) {
   const map: Record<UsageSource, { label: string; title: string; cls: string }> = {
     adjusted: {
       label: '已调整',
-      title: '已按固定输入或缓存比例配置调整上报量；输出 Token 与实际积分不变',
+      title: '已按固定输入、缓存比例或无缓存模式调整上报量；输出 Token 与实际积分不变',
       cls: 'border-violet-500/30 bg-violet-500/10 text-violet-600 dark:text-violet-400',
     },
     provider: {

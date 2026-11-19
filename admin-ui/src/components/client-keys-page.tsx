@@ -7,7 +7,6 @@ import {
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
-import { Switch } from '@/components/ui/switch'
 import {
   Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue,
 } from '@/components/ui/select'
@@ -195,13 +194,36 @@ function CreditsUsage({ used, max }: { used: number; max?: number }) {
 }
 
 /** 单个 Key 缓存计量开关的说明文案；全局开关关闭时 Key 级设置不生效 */
-function cacheMeteringHint(enabled: boolean, globalEnabled: boolean): string {
-  if (!globalEnabled) {
-    return '全局缓存计量模拟已在设置页关闭，所有 Key 都按无缓存上报，此项暂不生效。'
-  }
-  return enabled
-    ? '按客户端声明的 cache_control 断点模拟缓存读取与创建，与全局设置一致。'
-    : '不模拟缓存：输入 Token 全部计入 input tokens，缓存两项为 0。上游返回的真实用量仍原样上报。'
+type CacheMode = 'simulated' | 'provider' | 'no-cache'
+
+function CacheModeSelect({ id, mode, onChange, globalEnabled, disabled }: {
+  id: string
+  mode: CacheMode
+  onChange: (mode: CacheMode) => void
+  globalEnabled: boolean
+  disabled: boolean
+}) {
+  const hint = mode === 'no-cache'
+    ? '缓存读写并入普通输入，输出按上游用量上报。不应用固定输入或缓存比例。仅影响上报，不改变上游缓存。'
+    : mode === 'provider'
+      ? '保留上游返回的缓存读写明细；缺少上游用量时，输入和输出按本地估算。'
+      : globalEnabled
+        ? '保留固定输入和缓存比例设置；缺少上游用量时按请求前缀模拟缓存。'
+        : '全局模拟缓存已关闭，当前按上游用量上报。'
+  return (
+    <div>
+      <label htmlFor={id} className="text-[12px] text-muted-foreground">缓存计量</label>
+      <Select value={mode} onValueChange={(value) => onChange(value as CacheMode)} disabled={disabled}>
+        <SelectTrigger id={id}><SelectValue /></SelectTrigger>
+        <SelectContent>
+          <SelectItem value="simulated">模拟缓存</SelectItem>
+          <SelectItem value="provider">按上游上报</SelectItem>
+          <SelectItem value="no-cache">无缓存</SelectItem>
+        </SelectContent>
+      </Select>
+      <p className="mt-1 text-[11px] text-muted-foreground">{hint}</p>
+    </div>
+  )
 }
 
 function formatRelative(ts?: string): string {
@@ -259,7 +281,7 @@ export function ClientKeysPage() {
   const [createDesc, setCreateDesc] = useState('')
   const [createGroup, setCreateGroup] = useState('')
   const [createMaxCredits, setCreateMaxCredits] = useState('')
-  const [createCacheMetering, setCreateCacheMetering] = useState(true)
+  const [createCacheMode, setCreateCacheMode] = useState<CacheMode>('simulated')
   const [createCacheReadLimit, setCreateCacheReadLimit] = useState('')
   const [createCacheReadTarget, setCreateCacheReadTarget] = useState('')
   const [createBillingMode, setCreateBillingMode] = useState<ClientKeyBillingMode>('credits')
@@ -273,7 +295,7 @@ export function ClientKeysPage() {
   const [editDesc, setEditDesc] = useState('')
   const [editGroup, setEditGroup] = useState('')
   const [editMaxCredits, setEditMaxCredits] = useState('')
-  const [editCacheMetering, setEditCacheMetering] = useState(true)
+  const [editCacheMode, setEditCacheMode] = useState<CacheMode>('simulated')
   const [editCacheReadLimit, setEditCacheReadLimit] = useState('')
   const [editCacheReadTarget, setEditCacheReadTarget] = useState('')
   const [editBillingMode, setEditBillingMode] = useState<ClientKeyBillingMode>('credits')
@@ -291,12 +313,16 @@ export function ClientKeysPage() {
       toast.error('积分上限必须是非负数')
       return
     }
-    const cacheReadLimit = parseCacheReadLimitInput(createCacheReadLimit)
+    const cacheReadLimit = createCacheMode === 'simulated'
+      ? parseCacheReadLimitInput(createCacheReadLimit)
+      : undefined
     if (cacheReadLimit === 'invalid') {
       toast.error('模拟缓存读取上限必须是 0 到 100 的整数')
       return
     }
-    const cacheReadTarget = parseCacheReadLimitInput(createCacheReadTarget)
+    const cacheReadTarget = createCacheMode === 'simulated'
+      ? parseCacheReadLimitInput(createCacheReadTarget)
+      : undefined
     if (cacheReadTarget === 'invalid') {
       toast.error('模拟缓存读取目标必须是 0 到 100 的整数')
       return
@@ -312,7 +338,8 @@ export function ClientKeysPage() {
         description: createDesc.trim() || undefined,
         group: createGroup.trim() || undefined,
         maxCredits: maxCredits ?? undefined,
-        cacheMetering: createCacheMetering,
+        cacheMetering: createCacheMode !== 'provider',
+        reportWithoutCache: createCacheMode === 'no-cache',
         cacheReadLimitPercent: cacheReadLimit,
         cacheReadTargetPercent: cacheReadTarget,
         billingMode: createBillingMode,
@@ -324,8 +351,9 @@ export function ClientKeysPage() {
       setCreateDesc('')
       setCreateGroup('')
       setCreateMaxCredits('')
-      setCreateCacheMetering(true)
+      setCreateCacheMode('simulated')
       setCreateCacheReadLimit('')
+      setCreateCacheReadTarget('')
       setCreateBillingMode('credits')
       setCreateMaxCalls('')
       setShowCreatedPlain(true)
@@ -410,7 +438,7 @@ export function ClientKeysPage() {
     setEditDesc(item.description ?? '')
     setEditGroup(item.group ?? '')
     setEditMaxCredits(item.maxCredits != null ? String(item.maxCredits) : '')
-    setEditCacheMetering(item.cacheMetering)
+    setEditCacheMode(item.reportWithoutCache ? 'no-cache' : item.cacheMetering ? 'simulated' : 'provider')
     setEditCacheReadLimit(item.cacheReadLimitPercent != null ? String(item.cacheReadLimitPercent) : '')
     setEditCacheReadTarget(item.cacheReadTargetPercent != null ? String(item.cacheReadTargetPercent) : '')
     setEditBillingMode(item.billingMode)
@@ -426,12 +454,16 @@ export function ClientKeysPage() {
       toast.error('积分上限必须是非负数')
       return
     }
-    const cacheReadLimit = parseCacheReadLimitInput(editCacheReadLimit)
+    const cacheReadLimit = editCacheMode === 'simulated'
+      ? parseCacheReadLimitInput(editCacheReadLimit)
+      : undefined
     if (cacheReadLimit === 'invalid') {
       toast.error('模拟缓存读取上限必须是 0 到 100 的整数')
       return
     }
-    const cacheReadTarget = parseCacheReadLimitInput(editCacheReadTarget)
+    const cacheReadTarget = editCacheMode === 'simulated'
+      ? parseCacheReadLimitInput(editCacheReadTarget)
+      : undefined
     if (cacheReadTarget === 'invalid') {
       toast.error('模拟缓存读取目标必须是 0 到 100 的整数')
       return
@@ -448,7 +480,8 @@ export function ClientKeysPage() {
           name: editName.trim(),
           description: editDesc.trim(),
           group: editGroup.trim(),
-          cacheMetering: editCacheMetering,
+          cacheMetering: editCacheMode !== 'provider',
+          reportWithoutCache: editCacheMode === 'no-cache',
           cacheReadLimitPercent: cacheReadLimit,
           cacheReadTargetPercent: cacheReadTarget,
           billingMode: editBillingMode, maxCalls,
@@ -696,7 +729,9 @@ export function ClientKeysPage() {
         id: 'cacheMetering',
         header: '缓存计量',
         cell: (k) =>
-          !globalCacheMetering ? (
+          k.reportWithoutCache ? (
+            <Badge variant="secondary" title="缓存读写并入普通输入">无缓存</Badge>
+          ) : !globalCacheMetering ? (
             <span className="text-[12px] text-muted-foreground" title="设置页的全局缓存计量模拟已关闭">
               全局已关闭
             </span>
@@ -709,8 +744,8 @@ export function ClientKeysPage() {
                   : '模拟'}
             </Badge>
           ) : (
-            <Badge variant="secondary" title="输入全部计入 input tokens，缓存两项为 0">
-              无缓存
+            <Badge variant="secondary" title="保留上游缓存读写明细">
+              按上游上报
             </Badge>
           ),
       },
@@ -1107,35 +1142,29 @@ export function ClientKeysPage() {
                 onLimitChange={createBillingMode === 'calls' ? setCreateMaxCalls : setCreateMaxCredits}
                 disabled={createKey.isPending}
               />
-              <div className="flex items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <label htmlFor="create-cache-metering" className="text-[12px] text-muted-foreground">
-                    模拟缓存计量
-                  </label>
-                  <p className="mt-1 text-[11px] text-muted-foreground">
-                    {cacheMeteringHint(createCacheMetering, globalCacheMetering)}
-                  </p>
-                </div>
-                <Switch
-                  id="create-cache-metering"
-                  checked={createCacheMetering}
-                  onCheckedChange={setCreateCacheMetering}
-                  disabled={createKey.isPending}
-                  aria-label="模拟缓存计量"
-                />
-              </div>
-              <CacheReadTargetInput
-                id="create-cache-read-target"
-                value={createCacheReadTarget}
-                onChange={setCreateCacheReadTarget}
+              <CacheModeSelect
+                id="create-cache-mode"
+                mode={createCacheMode}
+                onChange={setCreateCacheMode}
+                globalEnabled={globalCacheMetering}
                 disabled={createKey.isPending}
               />
-              <CacheReadLimitInput
-                id="create-cache-read-limit"
-                value={createCacheReadLimit}
-                onChange={setCreateCacheReadLimit}
-                disabled={createKey.isPending}
-              />
+              {createCacheMode === 'simulated' && (
+                <>
+                  <CacheReadTargetInput
+                    id="create-cache-read-target"
+                    value={createCacheReadTarget}
+                    onChange={setCreateCacheReadTarget}
+                    disabled={createKey.isPending}
+                  />
+                  <CacheReadLimitInput
+                    id="create-cache-read-limit"
+                    value={createCacheReadLimit}
+                    onChange={setCreateCacheReadLimit}
+                    disabled={createKey.isPending}
+                  />
+                </>
+              )}
               <DialogFooter>
                 <Button type="button" variant="outline" onClick={() => setCreateOpen(false)} disabled={createKey.isPending}>
                   取消
@@ -1242,35 +1271,29 @@ export function ClientKeysPage() {
                 onLimitChange={editBillingMode === 'calls' ? setEditMaxCalls : setEditMaxCredits}
                 disabled={updateKey.isPending || setMaxCredits.isPending}
               />
-              <div className="flex items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <label htmlFor="edit-cache-metering" className="text-[12px] text-muted-foreground">
-                    模拟缓存计量
-                  </label>
-                  <p className="mt-1 text-[11px] text-muted-foreground">
-                    {cacheMeteringHint(editCacheMetering, globalCacheMetering)}
-                  </p>
-                </div>
-                <Switch
-                  id="edit-cache-metering"
-                  checked={editCacheMetering}
-                  onCheckedChange={setEditCacheMetering}
-                  disabled={updateKey.isPending || setMaxCredits.isPending}
-                  aria-label="模拟缓存计量"
-                />
-              </div>
-              <CacheReadTargetInput
-                id="edit-cache-read-target"
-                value={editCacheReadTarget}
-                onChange={setEditCacheReadTarget}
-                disabled={updateKey.isPending}
-              />
-              <CacheReadLimitInput
-                id="edit-cache-read-limit"
-                value={editCacheReadLimit}
-                onChange={setEditCacheReadLimit}
+              <CacheModeSelect
+                id="edit-cache-mode"
+                mode={editCacheMode}
+                onChange={setEditCacheMode}
+                globalEnabled={globalCacheMetering}
                 disabled={updateKey.isPending || setMaxCredits.isPending}
               />
+              {editCacheMode === 'simulated' && (
+                <>
+                  <CacheReadTargetInput
+                    id="edit-cache-read-target"
+                    value={editCacheReadTarget}
+                    onChange={setEditCacheReadTarget}
+                    disabled={updateKey.isPending || setMaxCredits.isPending}
+                  />
+                  <CacheReadLimitInput
+                    id="edit-cache-read-limit"
+                    value={editCacheReadLimit}
+                    onChange={setEditCacheReadLimit}
+                    disabled={updateKey.isPending || setMaxCredits.isPending}
+                  />
+                </>
+              )}
               <DialogFooter>
                 <Button type="button" variant="outline" onClick={() => setEditOpen(false)} disabled={updateKey.isPending || setMaxCredits.isPending}>取消</Button>
                 <Button type="submit" disabled={updateKey.isPending || setMaxCredits.isPending}>
