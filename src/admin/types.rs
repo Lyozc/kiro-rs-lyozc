@@ -702,6 +702,12 @@ pub struct AccountThrottleConfigResponse {
     pub failover: bool,
     /// 冷却时长（秒）
     pub cooldown_secs: u64,
+    /// 窗口内累计多少次账号级 429 才冷却
+    pub min_hits: u32,
+    /// 未达阈值时重试前的退避毫秒数
+    pub retry_delay_ms: u64,
+    /// 账号级 429 命中计数的滑动窗口（秒）
+    pub hit_window_secs: u64,
 }
 
 /// 更新账号级 429 限流故障转移配置
@@ -714,6 +720,15 @@ pub struct SetAccountThrottleConfigRequest {
     /// 冷却时长（秒）；缺省表示不修改，1..=86400
     #[serde(default)]
     pub cooldown_secs: Option<u64>,
+    /// 窗口内累计多少次 429 才冷却；缺省表示不修改，1..=100
+    #[serde(default)]
+    pub min_hits: Option<u32>,
+    /// 未达阈值时重试前的退避毫秒数；缺省表示不修改，0..=60000
+    #[serde(default)]
+    pub retry_delay_ms: Option<u64>,
+    /// 429 命中计数窗口（秒）；缺省表示不修改，1..=3600
+    #[serde(default)]
+    pub hit_window_secs: Option<u64>,
 }
 
 /// 普通模型 API 429 自动重试配置响应
@@ -1941,6 +1956,36 @@ impl From<CustomHeaderItem> for crate::model::custom_headers::CustomHeaderRule {
 #[serde(rename_all = "camelCase")]
 pub struct SetCustomHeadersRequest {
     pub headers: Vec<CustomHeaderItem>,
+}
+
+/// 内容过滤拒答自动回退配置响应（含运行统计）
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefusalFallbackConfigResponse {
+    /// 是否启用拒答自动回退
+    pub enabled: bool,
+    /// 源模型 → 回退目标模型映射
+    pub models: std::collections::HashMap<String, String>,
+    /// 同会话粘性回退时长（秒；0 表示关闭粘性仅单轮回退）
+    pub session_ttl_secs: u64,
+    /// 已触发拒答自动回退的总次数
+    pub fallback_triggered: u64,
+    /// 会话粘性命中、直接路由至回退模型的总次数
+    pub sticky_hits: u64,
+    /// 当前活跃的粘性回退会话数
+    pub active_sessions: usize,
+}
+
+/// 更新内容过滤拒答自动回退配置请求（部分更新）
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetRefusalFallbackConfigRequest {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub models: Option<std::collections::HashMap<String, String>>,
+    #[serde(default)]
+    pub session_ttl_secs: Option<u64>,
 }
 #[cfg(test)]
 mod query_tests {

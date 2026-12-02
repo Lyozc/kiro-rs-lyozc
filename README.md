@@ -382,6 +382,9 @@ Admin API 鉴权同样支持：
 | `loadBalancingMode` | `priority` | `priority` 或 `balanced` |
 | `accountThrottleFailover` | `true` | 账号级 429 是否冷却并切换凭据；覆盖 USER/CREDIT 请求限流和 suspicious activity |
 | `accountThrottleCooldownSecs` | `1800` | 账号级 429 限流冷却秒数 |
+| `accountThrottleMinHits` | `1` | 同一凭据在窗口内累计多少次账号级 429 才冷却；`1` 为首次即冷却（原行为），大于 1 时前几次只退避重试 |
+| `accountThrottleRetryDelayMs` | `800` | 未达 `accountThrottleMinHits` 时重试前的退避毫秒数，范围 0–60000 |
+| `accountThrottleHitWindowSecs` | `60` | 账号级 429 命中计数的滑动窗口秒数，范围 1–3600；成功或窗口过期清零 |
 | `modelApi429RetryEnabled` | `true` | 无需换号的容量类模型 API 429 是否由中转自动重试 |
 | `suspendedDetectionEnabled` | `true` | 是否识别 403 账号封禁文案（`suspended` + `locked your account`）并立即禁用该凭据、不参与自愈 |
 | `selfHealEnabled` | `true` | 全部凭据被自动禁用时是否重置失败计数并重新启用（自愈） |
@@ -395,6 +398,7 @@ Admin API 鉴权同样支持：
 | `cacheMeteringFlushIntervalSecs` | `300` | 快照落盘间隔（秒），钳到 `[10, 3600]`，仅在落盘开启时有意义 |
 | `cacheMeteringMissDiagnostics` | `true` | 是否开启 miss 归因墓碑表（约 3MB 封顶），关闭后 `missEvicted` 退化为 `missNoEntry` |
 | `traceEnabled` | `true` | 是否写入 `traces.db` |
+| `costTrackingEnabled` | `false` | 启用账号成本采集和 `costs.db`，详见 [账号成本](docs/ACCOUNT-COSTS.md) |
 | `traceRetentionDays` | `7` | trace 保留天数 |
 | `usageLogRetentionDays` | `31` | `usage_log.*.jsonl` 保留天数 |
 | `countTokensApiUrl` | 无 | 外部 count_tokens API 地址 |
@@ -623,6 +627,7 @@ KIRO_API_KEY=ksk_xxx ./kiro-rs
 - `gpt-5.6-sol`、`gpt-5.6-terra`、`gpt-5.6-luna`：`1_000_000`（静态模型声明最大输出为 `64_000`）
 - 其它 `gpt-5.*`：`272_000`
 - `claude-sonnet-4.6`、`claude-sonnet-4.8`、`claude-sonnet-5`、`claude-sonnet-5.5`、`claude-opus-4.6`、`claude-opus-4.7`、`claude-opus-4.8`、`claude-opus-5`、`claude-opus-5.5`、`claude-haiku-5.5`、`claude-fable-5`：`1_000_000`
+- `grok-4.7`：`500_000`
 - 其它模型：`200_000`
 
 ### 自定义模型
@@ -777,8 +782,10 @@ Kiro 上游没有原生的结构化输出字段，因此 `output_config.format =
 服务端会把 Anthropic tools 转成 Kiro 工具定义，并处理以下兼容逻辑：
 
 - 长工具名会被缩短，并在响应流中恢复原始名称。
-- 孤立的 `tool_use` / `tool_result` 会被过滤或修复，避免上游因消息配对错误返回不可恢复错误。
+- 历史 `tool_use.id` 与配对的 `tool_result.tool_use_id` 采用同一映射：长度 1–64 且只含 `[A-Za-z0-9_-]` 的 ID 原样保留，其它 ID 映射为确定性的合法 ID，兼容 Kiro 不同模型路径的共同约束。发生映射时记录 INFO 日志，只包含原长度、映射后 ID 和 `empty` / `too_long` / `invalid_characters` 原因，不记录客户端原始 ID。
+- 孤立的 `tool_use` / `tool_result` 会被过滤或修复，避免上游因消息配对错误返回不可恢复错误；历史 user 消息中的 tool result 只保留能匹配紧邻前一条 assistant 工具调用的首个结果，孤立和重复结果会记录 WARN 后删除。
 - tool_result 中的图片会提升到 Kiro 顶层图片字段，并走同一套图片缩放逻辑。
+- Claude Code ToolSearch 返回的 `tool_reference` 会保留为结构化 tool result，并与对应工具定义使用同一个名称映射；引用缺少 `tool_name` 或当前轮未携带对应 schema 时返回客户端请求错误，历史轮次保持原映射透传。
 
 raw 仍保留上游所需的 schema 规范化、工具描述长度限制，并非整份 HTTP 请求逐字透传。原生服务端 WebSearch、代码执行的后端支持也不由这个选项控制。
 
@@ -1033,7 +1040,7 @@ credential.apiRegion -> credential.region -> config.apiRegion -> config.region
 | `amazonaws`（默认） | `q.{apiRegion}.amazonaws.com` | 原有行为 |
 | `kiro` | `runtime.{apiRegion}.kiro.dev` | 新版 Kiro IDE / Kiro CLI 使用的域名；官方客户端只内置 `us-east-1`、`eu-central-1` 等少数区域 |
 
-Token 刷新、用量查询、`ListAvailableProfiles` 等 REST 接口不受影响。可在 Admin 面板「调度设置 → 上游域名」切换，或调用 `PUT /api/admin/config/api-domain`（Body：`{"domain":"kiro"}`），立即生效并写回 `config.json`，无需重启。
+用量、模型列表、Profile 查询及偏好设置随域名选择切换：`kiro` 使用 `management.{region}.kiro.dev`，`amazonaws` 使用 `q.{region}.amazonaws.com`，只保留域内区域回退。Token 刷新不受影响。切换及失败回滚均清空模型缓存，旧的在途请求不会回填缓存，但原调用仍可能收到旧域响应。已有持久化 Profile ARN 保留，不会自动重新选取；首次发现则使用当前域。可在 Admin 面板「调度设置 → 上游域名」切换，或调用 `PUT /api/admin/config/api-domain`（Body：`{"domain":"kiro"}`），立即生效并写回 `config.json`，无需重启。
 
 ### 代理优先级
 
@@ -1099,7 +1106,7 @@ credential.proxyUrl -> config.proxyUrl -> direct
 - 单凭据连续 API 失败会增加失败计数，达到阈值后跳过。
 - 402 / quota exhausted 会禁用该凭据并切换。
 - 401 / 403 中识别到 bearer token 失效时，会对该凭据强制刷新一次 token 后重试。
-- USER/CREDIT 请求限流和 suspicious activity 429 可触发账号级冷却并切换凭据。
+- USER/CREDIT 请求限流和 suspicious activity 429 可触发账号级冷却并切换凭据。默认首次命中即冷却；`accountThrottleMinHits` 设为 2 以上时，同一凭据在 `accountThrottleHitWindowSecs` 窗口内累计达到该次数才冷却，前几次按 `accountThrottleRetryDelayMs` 退避重试，成功或窗口过期会清零计数。
 - `INSUFFICIENT_MODEL_CAPACITY` 等容量类 429 不切换凭据，可配置是否在当前凭据上退避重试。
 - 400 客户端请求错误不会切换凭据。
 - 网关超时和部分不可恢复错误会快速失败，避免一次请求内无限放大重试。
@@ -1115,7 +1122,7 @@ credential.proxyUrl -> config.proxyUrl -> direct
 - 构建并推送 Docker Hub 多架构镜像。
 - 创建 GitHub Release。
 
-当前稳定版：[v0.9.8](https://github.com/ZyphrZero/kiro.rs/releases/tag/v0.9.8)。
+当前稳定版：[v0.9.11](https://github.com/ZyphrZero/kiro.rs/releases/tag/v0.9.11)。
 
 Docker 镜像：
 

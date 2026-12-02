@@ -26,7 +26,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::handlers::post_messages;
+use super::handlers::post_messages_with_native_reasoning;
 use super::middleware::{AppState, KeyContext};
 use super::stream::REFUSAL_STOP_REASON;
 use super::types::{
@@ -120,6 +120,10 @@ pub async fn post_chat_completions(
     Json(req): Json<ChatCompletionRequest>,
 ) -> Response {
     let want_stream = req.stream;
+    let reasoning_explicitly_disabled = req
+        .reasoning_effort
+        .as_deref()
+        .is_some_and(|e| e.trim().eq_ignore_ascii_case("none"));
     let model = req.model.clone();
     let metadata = resolve_session_metadata(req.prompt_cache_key.as_deref(), &headers);
 
@@ -139,7 +143,14 @@ pub async fn post_chat_completions(
     };
 
     // 2. Reuse the Anthropic chain with the client's streaming preference.
-    let inner = post_messages(State(state.clone()), Extension(key_ctx), Json(anthropic_req)).await;
+    // 若客户端显式通过 reasoning_effort="none" 关闭思考，则不透传上游原生 reasoning。
+    let inner = post_messages_with_native_reasoning(
+        State(state.clone()),
+        Extension(key_ctx),
+        Json(anthropic_req),
+        want_stream && !reasoning_explicitly_disabled,
+    )
+    .await;
 
     // 把内层 Anthropic 响应上的自定义响应头透传到 OpenAI 响应。
     let mut configured_names = state
@@ -841,7 +852,7 @@ impl ChatStreamContext {
         }
         let index = data.get("index").and_then(Value::as_u64).unwrap_or(0);
         match event {
-            "ping" => vec![Bytes::from_static(b": ping\n\n")],
+            "ping" => vec![self.chunk(json!({}), None, None)],
             "message_start" => vec![self.chunk(json!({"role": "assistant"}), None, None)],
             "content_block_start" => {
                 let block = &data["content_block"];
@@ -869,6 +880,12 @@ impl ChatStreamContext {
             }
             "content_block_delta" => match data["delta"]["type"].as_str() {
                 Some("text_delta") => vec![self.chunk(json!({"content": data["delta"]["text"]}), None, None)],
+                Some("thinking_delta") => match data["delta"]["thinking"].as_str() {
+                    Some(thinking) if !thinking.is_empty() => {
+                        vec![self.chunk(json!({"reasoning_content": thinking}), None, None)]
+                    }
+                    _ => Vec::new(),
+                },
                 Some("input_json_delta") => match self.tools.get(&index) {
                     Some(tool_index) => vec![self.chunk(json!({"tool_calls": [{"index": tool_index, "function": {"arguments": data["delta"]["partial_json"]}}]}), None, None)],
                     None => self.fail(json!({"type": "api_error", "message": "Upstream tool delta has no matching tool"})),

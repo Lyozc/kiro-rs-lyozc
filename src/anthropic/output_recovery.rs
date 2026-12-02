@@ -80,11 +80,19 @@ async fn dispatch(
     payload: MessagesRequest,
     cc: bool,
     buffered_sse: bool,
+    stream_native_reasoning: bool,
 ) -> Response {
     if cc {
         handlers::post_messages_cc_inner_impl(state, key, payload, buffered_sse).await
     } else {
-        handlers::post_messages_inner_impl(state, key, payload, buffered_sse).await
+        handlers::post_messages_inner_impl(
+            state,
+            key,
+            payload,
+            buffered_sse,
+            stream_native_reasoning,
+        )
+        .await
     }
 }
 
@@ -94,10 +102,19 @@ pub(super) async fn run(
     mut payload: MessagesRequest,
     cc: bool,
     buffered_sse: bool,
+    stream_native_reasoning: bool,
 ) -> Response {
     handlers::override_thinking_from_model_name(&mut payload);
     if !eligible(&payload) {
-        return dispatch(state, key, payload, cc, buffered_sse).await;
+        return dispatch(
+            state,
+            key,
+            payload,
+            cc,
+            buffered_sse,
+            stream_native_reasoning,
+        )
+        .await;
     }
     let hook = UsageRecordHook::from_state(&state, key.key_id, payload.model.clone());
     let capture = Arc::new(UsageCapture::with_policy(hook.cache_policy));
@@ -109,17 +126,38 @@ pub(super) async fn run(
         payload.clone(),
         cc,
         buffered_sse,
+        stream_native_reasoning,
     )
     .await;
     if payload.stream && response.status().is_success() {
-        return stream_response(response, state, key, payload, cc, capture, settlement);
+        return stream_response(
+            response,
+            state,
+            key,
+            payload,
+            cc,
+            stream_native_reasoning,
+            capture,
+            settlement,
+        );
     }
     let mut settlement = settlement;
-    let response = json_response(response, state, key, payload, cc, buffered_sse, &capture).await;
+    let response = json_response(
+        response,
+        state,
+        key,
+        payload,
+        cc,
+        buffered_sse,
+        stream_native_reasoning,
+        &capture,
+    )
+    .await;
     settlement.finish(response.status().is_success());
     response
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn json_response(
     mut response: Response,
     state: AppState,
@@ -127,6 +165,7 @@ async fn json_response(
     payload: MessagesRequest,
     cc: bool,
     buffered_sse: bool,
+    stream_native_reasoning: bool,
     capture: &UsageCapture,
 ) -> Response {
     for attempt in 0..2 {
@@ -149,6 +188,7 @@ async fn json_response(
                 recovery_request(&payload),
                 cc,
                 buffered_sse,
+                stream_native_reasoning,
             )
             .await;
             continue;
@@ -204,12 +244,14 @@ fn visible(event: &Value) -> bool {
                 .is_some_and(|text| !text.trim().is_empty()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_response(
     response: Response,
     state: AppState,
     key: KeyContext,
     payload: MessagesRequest,
     cc: bool,
+    stream_native_reasoning: bool,
     capture: Arc<UsageCapture>,
     mut settlement: Settlement,
 ) -> Response {
@@ -341,6 +383,7 @@ fn stream_response(
                 recovery_request(&payload),
                 cc,
                 false,
+                stream_native_reasoning,
             );
             tokio::pin!(request);
             let response = loop {
@@ -461,6 +504,7 @@ mod tests {
             state,
             key,
             request,
+            false,
             false,
             capture,
             settlement,

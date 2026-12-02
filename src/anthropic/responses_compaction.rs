@@ -19,7 +19,9 @@ use uuid::Uuid;
 use crate::kiro::model::requests::kiro::KiroRequest;
 use crate::token;
 
-use super::super::converter::{ConversionPurpose, convert_request_with_purpose};
+use super::super::converter::{
+    ConversionPurpose, convert_request_with_purpose, map_tool_use_id_for_kiro,
+};
 use super::super::handlers::{
     NonStreamExecutionError, UsageRecordHook, execute_non_stream_request, map_provider_error,
     new_non_stream_request_tracer,
@@ -284,6 +286,7 @@ async fn run_attempt(
         }
     };
 
+    let client_effort = super::super::converter::describe_client_effort(&anthropic_req);
     let conversion = convert_request_with_purpose(
         &anthropic_req,
         state.tool_compatibility_mode,
@@ -296,6 +299,7 @@ async fn run_attempt(
             &error.to_string(),
         ))
     })?;
+    let upstream_thinking = conversion.upstream_thinking;
     let kiro_request = KiroRequest {
         conversation_state: conversion.conversation_state,
         profile_arn: None,
@@ -310,17 +314,18 @@ async fn run_attempt(
     })?;
     tracing::debug!("Kiro compaction request body: {}", request_body);
 
-    let input_tokens = token::count_all_tokens(
-        anthropic_req.model.clone(),
-        anthropic_req.system.clone(),
-        anthropic_req.messages.clone(),
-        anthropic_req.tools.clone(),
+    let input_tokens = token::count_all_tokens_ref(
+        &anthropic_req.model,
+        anthropic_req.system.as_deref(),
+        &anthropic_req.messages,
+        anthropic_req.tools.as_deref(),
     ) as i32;
     let mut hook = UsageRecordHook::from_state(&state, key_ctx.key_id, model.to_string());
     hook.count_call = false;
     let cache_usage = state.compute_cache_usage_for_key(&anthropic_req, key_ctx.key_id).await;
     let tracer = new_non_stream_request_tracer(&state, key_ctx.clone(), model.to_string());
-    let anthropic = execute_non_stream_request(
+    tracer.set_thinking_request(client_effort, upstream_thinking);
+    let (anthropic, _credential_id) = execute_non_stream_request(
         provider,
         &request_body,
         model,
@@ -420,7 +425,7 @@ fn terminal_tool_uses(content: &Value) -> Vec<(String, String)> {
         .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_use"))
         .filter_map(|block| {
             Some((
-                block.get("id")?.as_str()?.to_string(),
+                map_tool_use_id_for_kiro(block.get("id")?.as_str()?.to_string()),
                 block.get("name")?.as_str()?.to_string(),
             ))
         })
@@ -852,6 +857,21 @@ mod tests {
         let mut usage = CompactionUsage::default();
         usage.add(&parsed);
         validate(parsed, usage.into_json())
+    }
+
+    #[test]
+    fn historical_tool_names_use_kiro_compatible_call_ids() {
+        let messages = vec![Message {
+            role: "assistant".to_string(),
+            content: json!([
+                {"type": "tool_use", "id": "call.with.dot", "name": "Read", "input": {}}
+            ]),
+        }];
+
+        let names = historical_tool_names(&messages);
+        let mapped = map_tool_use_id_for_kiro("call.with.dot".to_string());
+        assert_eq!(names.get(&mapped).map(String::as_str), Some("Read"));
+        assert!(!names.contains_key("call.with.dot"));
     }
 
     #[test]

@@ -80,6 +80,7 @@ enum Mode {
     ExecutionSchema,
     ExecutionSearch,
     GatedChatText,
+    GatedChatReasoning,
     GatedToolArguments,
     CompactionRetry,
     Filtered,
@@ -108,6 +109,12 @@ enum Mode {
     RefusedBare,
     /// 上游不下发 tokenUsage，只给 contextUsage：走本地计量回退路径。
     ContextUsageOnly,
+    /// `claude-opus-5.5` 返回思考后 CYBER 拒答；回退到 `claude-opus-4.8` 时正常作答。
+    RefusalFallbackCyber,
+    /// `claude-opus-5.5` 返回 BIO 拒答（显式高危类别，不应自动回退）。
+    RefusalFallbackBio,
+    /// `claude-opus-5.5` 已输出可见正文后才拒答（流式不可回退）。
+    RefusalFallbackAfterText,
     /// 上游按给定片段依次返回 assistantResponseEvent，随后 metadataEvent（用量 13/17）。
     Reply(&'static [&'static str]),
     ReplyWithCredits(&'static [&'static str]),
@@ -240,6 +247,79 @@ async fn integration_repeat_guard_records_error() {
     }
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].final_status, "error");
+}
+
+#[tokio::test]
+async fn account_costs_track_gateway_usage_and_require_admin_authentication() {
+    use crate::admin::{
+        AdminService, AdminState, ClientKeyManager, GroupManager, UsageAggregator,
+        costs::CostStore, create_admin_router,
+    };
+
+    let directory = std::env::temp_dir().join(format!("kiro-costs-api-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&directory).unwrap();
+    let mut fixture = fixture(Mode::ReplyWithCredits(&["hello"])).await;
+    let provider = Arc::get_mut(fixture.state.kiro_provider.as_mut().unwrap()).unwrap();
+    provider.set_cost_store(CostStore::open(directory.join("costs.db")).unwrap());
+    let provider = fixture.state.kiro_provider.as_ref().unwrap().clone();
+    let credential_id = provider.token_manager().snapshot().entries[0].id;
+    let admin = AdminState::new(
+        "fixture-admin-only",
+        AdminService::new(provider.token_manager().clone(), vec!["fixture".into()])
+            .with_kiro_provider(provider),
+        Arc::new(ClientKeyManager::new()),
+        Arc::new(UsageAggregator::new()),
+        Arc::new(TraceStore::open_in_memory().unwrap()),
+        Arc::new(GroupManager::new()),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, create_admin_router(admin)).await.unwrap();
+    });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let now = chrono::Utc::now();
+    let purchase_url = format!("{base}/costs/purchases");
+    let purchase = json!({
+        "id": uuid::Uuid::new_v4().to_string(), "credentialId": credential_id,
+        "amount": "8", "credits": "2",
+        "effectiveAt": now - chrono::Duration::minutes(1),
+        "paidAt": now - chrono::Duration::minutes(1), "kind": "purchase",
+    });
+    assert_eq!(client.post(&purchase_url).json(&purchase).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED);
+    client.post(&purchase_url).header("x-api-key", "fixture-admin-only")
+        .json(&purchase).send().await.unwrap().error_for_status().unwrap();
+    for stream in [false, true] {
+        let response = request(fixture.state.clone(), "messages", stream).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let overview_url = format!("{base}/costs/overview");
+    let window = [
+        ("from", (now - chrono::Duration::minutes(2)).to_rfc3339()),
+        ("to", (now + chrono::Duration::minutes(2)).to_rfc3339()),
+        ("credentialId", credential_id.to_string()),
+    ];
+    assert_eq!(client.get(&overview_url).query(&window).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED);
+    let report: serde_json::Value = client.get(&overview_url).query(&window)
+        .header("x-api-key", "fixture-admin-only").send().await.unwrap()
+        .error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(report["totals"]["reportedCredits"], "0.5");
+    assert_eq!(report["totals"]["usageCost"], "2");
+    assert_eq!(report["totals"]["missingMeteringCalls"], 0);
+    assert_eq!(report["recentCalls"].as_array().unwrap().len(), 2);
+    server.abort();
+    let _ = server.await;
+    drop(fixture);
+    for _ in 0..20 {
+        if std::fs::remove_dir_all(&directory).is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 async fn assert_ungrouped_key_usage(is_system: bool) {
@@ -571,6 +651,50 @@ async fn fixture_with_config(mode: Mode, config: Config) -> Fixture {
                 bytes.extend_from_slice(&frame("metadataEvent", json!({"tokenUsage":{"uncachedInputTokens":13,"outputTokens":17,"cacheReadInputTokens":3,"cacheWriteInputTokens":2}})));
                 return Response::new(Body::from(bytes));
             }
+            if matches!(mode, Mode::RefusalFallbackCyber | Mode::RefusalFallbackBio | Mode::RefusalFallbackAfterText) {
+                let model_id = request
+                    .pointer("/conversationState/currentMessage/userInputMessage/modelId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let mut bytes = Vec::new();
+                if model_id == "claude-opus-4.8" {
+                    for part in [
+                        frame("reasoningContentEvent", json!({"text":"Thinking on 4.8..."})),
+                        frame("assistantResponseEvent", json!({"content":"Fallback answer from 4.8"})),
+                        frame("metadataEvent", json!({
+                            "stopReason":"END_TURN",
+                            "tokenUsage":{"uncachedInputTokens":20,"outputTokens":12,"cacheReadInputTokens":5,"cacheWriteInputTokens":1}
+                        })),
+                        frame("meteringEvent", json!({"unit":"credit","unitPlural":"credits","usage":0.15})),
+                    ] { bytes.extend_from_slice(&part); }
+                } else if matches!(mode, Mode::RefusalFallbackBio) {
+                    for part in [
+                        frame("reasoningContentEvent", json!({"text":"Thinking..."})),
+                        frame("metadataEvent", json!({
+                            "stopReason":"CONTENT_FILTERED",
+                            "stopDetails":{"refusal":{"category":"BIO","explanation":"Safety policy refusal."}}
+                        })),
+                    ] { bytes.extend_from_slice(&part); }
+                } else if matches!(mode, Mode::RefusalFallbackAfterText) {
+                    for part in [
+                        frame("assistantResponseEvent", json!({"content":"partial visible text"})),
+                        frame("metadataEvent", json!({
+                            "stopReason":"CONTENT_FILTERED",
+                            "stopDetails":{"refusal":{"category":"CYBER","explanation":"Late refusal."}}
+                        })),
+                    ] { bytes.extend_from_slice(&part); }
+                } else {
+                    for part in [
+                        frame("reasoningContentEvent", json!({"text":"Thinking on 5.5..."})),
+                        frame("metadataEvent", json!({
+                            "stopReason":"CONTENT_FILTERED",
+                            "stopDetails":{"refusal":{"category":"CYBER","explanation":"Cannot continue on 5.5."}}
+                        })),
+                        frame("contextUsageEvent", json!({"contextUsagePercentage":100.0})),
+                    ] { bytes.extend_from_slice(&part); }
+                }
+                return Response::new(Body::from(bytes));
+            }
             if matches!(mode, Mode::Overloaded) {
                 return Response::builder().status(500).body(Body::from(r#"{"message":"high load","reason":"MODEL_TEMPORARILY_UNAVAILABLE"}"#)).unwrap();
             }
@@ -730,6 +854,24 @@ async fn fixture_with_config(mode: Mode, config: Config) -> Fixture {
             if matches!(mode, Mode::GatedChatText) {
                 let first = frame("assistantResponseEvent", json!({"content": chat_stream_tests::first_text()}));
                 let second = frame("assistantResponseEvent", json!({"content": chat_stream_tests::second_text()}));
+                let metadata = frame("metadataEvent", json!({"tokenUsage": {
+                    "uncachedInputTokens":13,"outputTokens":17,"cacheReadInputTokens":3,"cacheWriteInputTokens":2
+                }}));
+                let second_gate = release_arguments.clone();
+                let chunks = stream::once(async move { Ok::<_, Infallible>(first) })
+                    .chain(stream::once(async move {
+                        second_gate.notified().await;
+                        Ok::<_, Infallible>(second)
+                    }))
+                    .chain(stream::once(async move {
+                        release_arguments.notified().await;
+                        Ok::<_, Infallible>(metadata)
+                    }));
+                return Response::new(Body::from_stream(chunks));
+            }
+            if matches!(mode, Mode::GatedChatReasoning) {
+                let first = frame("reasoningContentEvent", json!({"text": "first reasoning"}));
+                let second = frame("assistantResponseEvent", json!({"content": "final answer"}));
                 let metadata = frame("metadataEvent", json!({"tokenUsage": {
                     "uncachedInputTokens":13,"outputTokens":17,"cacheReadInputTokens":3,"cacheWriteInputTokens":2
                 }}));
@@ -2228,7 +2370,26 @@ async fn gateway_disabled_thinking_keeps_reasoning_out_of_every_api() {
     for endpoint in ["messages", "cc", "chat", "responses"] {
         for streaming in [false, true] {
             let f = fixture(Mode::HiddenReasoning).await;
-            let response = request(f.state.clone(), endpoint, streaming).await;
+            let response = if endpoint == "chat" && streaming {
+                post_chat_completions(
+                    axum::extract::State(f.state.clone()),
+                    Extension(key()),
+                    HeaderMap::new(),
+                    Json(
+                        serde_json::from_value(json!({
+                            "model": "gpt-5.6-sol",
+                            "max_tokens": 64,
+                            "stream": true,
+                            "reasoning_effort": "none",
+                            "messages": [{"role": "user", "content": "hello"}]
+                        }))
+                        .unwrap(),
+                    ),
+                )
+                .await
+            } else {
+                request(f.state.clone(), endpoint, streaming).await
+            };
             assert_eq!(response.status(), StatusCode::OK, "{endpoint}");
             let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
             let wire = String::from_utf8_lossy(&body);
@@ -2237,6 +2398,36 @@ async fn gateway_disabled_thinking_keeps_reasoning_out_of_every_api() {
             assert!(!wire.contains("upstream-signature"), "{endpoint}: {wire}");
         }
     }
+
+    // Streaming OpenAI chat completions without `reasoning_effort` relays native reasoning as
+    // `delta.reasoning_content` while still keeping it out of `delta.content` and stripping signatures.
+    let f = fixture(Mode::HiddenReasoning).await;
+    let response = request(f.state.clone(), "chat", true).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let wire = String::from_utf8_lossy(&body);
+    assert!(!wire.contains("upstream-signature"), "chat stream: {wire}");
+    let chunks: Vec<serde_json::Value> = wire
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|line| *line != "[DONE]")
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let content: String = chunks
+        .iter()
+        .filter_map(|chunk| chunk.pointer("/choices/0/delta/content").and_then(|v| v.as_str()))
+        .collect();
+    let reasoning: String = chunks
+        .iter()
+        .filter_map(|chunk| {
+            chunk
+                .pointer("/choices/0/delta/reasoning_content")
+                .and_then(|v| v.as_str())
+        })
+        .collect();
+    assert!(content.contains("2025-01"), "{content}");
+    assert!(!content.contains("hidden reasoning"), "{content}");
+    assert!(reasoning.contains("hidden reasoning"), "{reasoning}");
 }
 
 #[tokio::test]
@@ -4269,4 +4460,512 @@ async fn gateway_dsh_master_key_reports_cache_hits_without_session_header() {
     let (read_other, create_other) = send(other).await;
     assert_eq!(read_other, 0, "不同会话不应命中");
     assert!(create_other > 0);
+}
+
+#[tokio::test]
+async fn gateway_refusal_fallback_streaming_and_sticky_session() {
+    use crate::model::refusal_fallback::{RefusalFallbackConfig, RefusalFallbackManager};
+
+    let f = fixture(Mode::RefusalFallbackCyber).await;
+    let store = Arc::new(TraceStore::open_in_memory().unwrap());
+    let mgr = RefusalFallbackManager::new(RefusalFallbackConfig {
+        enabled: true,
+        session_ttl_secs: 900,
+        ..Default::default()
+    });
+    let state = f
+        .state
+        .clone()
+        .with_trace_store(Some(store.clone()))
+        .with_refusal_fallback(Some(mgr.clone()));
+
+    let session_user = "user_0000000000000000000000000000000000000000000000000000000000000000_account__session_11111111-2222-3333-4444-555555555555";
+    let make_req = |prompt: &str| {
+        json!({
+            "model": "claude-opus-5.5",
+            "max_tokens": 1024,
+            "stream": true,
+            "thinking": { "type": "adaptive" },
+            "output_config": { "effort": "high" },
+            "metadata": { "user_id": session_user },
+            "messages": [{ "role": "user", "content": prompt }]
+        })
+    };
+
+    // 第 1 轮：5.5 仅输出思考后触发 CYBER 拒答 → 无缝关闭思考块 #0，回退到 4.8 完成作答
+    let resp1 = post_messages(
+        axum::extract::State(state.clone()),
+        Extension(key()),
+        Json(serde_json::from_value(make_req("turn 1")).unwrap()),
+    )
+    .await;
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let sse1 = body_string(resp1).await;
+    let events1 = parse_sse(&sse1);
+    let shape1 = sse_shape(&events1);
+    assert_eq!(shape1.first().map(String::as_str), Some("message_start"));
+    assert_eq!(shape1.last().map(String::as_str), Some("message_stop"));
+    assert!(
+        events1.iter().any(|(ev, data)| {
+            ev == "content_block_delta"
+                && data["index"] == 0
+                && data["delta"]["type"] == "signature_delta"
+        }),
+        "5.5 思考块 #0 回退前应以 signature_delta 正常收尾: {events1:?}"
+    );
+    assert!(
+        shape1.contains(&"content_block_stop#0".to_owned())
+            && shape1.contains(&"content_block_start#1".to_owned())
+            && shape1.contains(&"content_block_start#2".to_owned()),
+        "回退后块索引应单调递增且不重叠: {shape1:?}"
+    );
+    assert!(
+        sse_text(&events1).contains("Fallback answer from 4.8"),
+        "{events1:?}"
+    );
+    let delta1 = events1
+        .iter()
+        .find(|(ev, _)| ev == "message_delta")
+        .map(|(_, d)| d)
+        .unwrap();
+    assert_eq!(delta1["delta"]["stop_reason"], "end_turn", "{delta1}");
+    assert!(delta1["delta"].get("stop_details").is_none(), "{delta1}");
+
+    {
+        let bodies = f.bodies.lock();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(
+            bodies[0]["conversationState"]["currentMessage"]["userInputMessage"]["modelId"],
+            "claude-opus-5.5"
+        );
+        assert_eq!(
+            bodies[1]["conversationState"]["currentMessage"]["userInputMessage"]["modelId"],
+            "claude-opus-4.8"
+        );
+    }
+
+    // 第 2 轮：同一会话命中粘性回退 → 直接路由到 4.8，不再请求 5.5
+    let resp2 = post_messages(
+        axum::extract::State(state.clone()),
+        Extension(key()),
+        Json(serde_json::from_value(make_req("turn 2")).unwrap()),
+    )
+    .await;
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let events2 = parse_sse(&body_string(resp2).await);
+    assert!(
+        sse_text(&events2).contains("Fallback answer from 4.8"),
+        "{events2:?}"
+    );
+    {
+        let bodies = f.bodies.lock();
+        assert_eq!(bodies.len(), 3, "粘性命中应跳过 5.5 直接走 4.8");
+        assert_eq!(
+            bodies[2]["conversationState"]["currentMessage"]["userInputMessage"]["modelId"],
+            "claude-opus-4.8"
+        );
+    }
+
+    let stats = mgr.stats();
+    assert_eq!(stats.fallback_triggered, 1);
+    assert_eq!(stats.sticky_hits, 1);
+    assert_eq!(stats.active_sessions, 1);
+
+    let mut records = Vec::new();
+    for _ in 0..50 {
+        records = store
+            .query_paged(&TraceQuery {
+                limit: 10,
+                ..Default::default()
+            })
+            .0;
+        if records.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(records.len(), 2, "两轮均应写入 trace: {records:?}");
+    let details: Vec<Option<&str>> = records
+        .iter()
+        .map(|r| r.refusal_detail.as_deref())
+        .collect();
+    assert!(details.contains(&Some("CYBER: Cannot continue on 5.5.")), "{details:?}");
+    assert!(details.contains(&Some("sticky_session_fallback")), "{details:?}");
+    assert!(records.iter().all(|r| r.fallback_model.as_deref() == Some("claude-opus-4.8")));
+    assert!(records.iter().all(|r| r.thinking_match.as_deref() == Some("match")), "{records:?}");
+    assert!(records.iter().all(|r| r.stop_reason.as_deref() == Some("end_turn")), "{records:?}");
+}
+
+#[tokio::test]
+async fn gateway_refusal_fallback_non_stream() {
+    use crate::model::refusal_fallback::{RefusalFallbackConfig, RefusalFallbackManager};
+
+    let f = fixture(Mode::RefusalFallbackCyber).await;
+    let store = Arc::new(TraceStore::open_in_memory().unwrap());
+    let mgr = RefusalFallbackManager::new(RefusalFallbackConfig {
+        enabled: true,
+        session_ttl_secs: 0,
+        ..Default::default()
+    });
+    let state = f
+        .state
+        .clone()
+        .with_trace_store(Some(store.clone()))
+        .with_refusal_fallback(Some(mgr.clone()));
+
+    let payload = json!({
+        "model": "claude-opus-5.5",
+        "max_tokens": 512,
+        "stream": false,
+        "messages": [{ "role": "user", "content": "hello" }]
+    });
+    let resp = post_messages(
+        axum::extract::State(state),
+        Extension(key()),
+        Json(serde_json::from_value(payload).unwrap()),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert_eq!(body["stop_reason"], "end_turn", "{body}");
+    assert!(body.get("stop_details").is_none(), "{body}");
+    let texts: String = body["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|b| b.get("text").and_then(|v| v.as_str()))
+        .collect();
+    assert!(texts.contains("Fallback answer from 4.8"), "{body}");
+    assert_eq!(f.calls.load(Ordering::Relaxed), 2);
+    assert_eq!(mgr.stats().fallback_triggered, 1);
+    assert_eq!(mgr.stats().active_sessions, 0, "TTL=0 时不应写入粘性表");
+
+    let mut records = Vec::new();
+    for _ in 0..50 {
+        records = store
+            .query_paged(&TraceQuery {
+                limit: 10,
+                ..Default::default()
+            })
+            .0;
+        if !records.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].fallback_model.as_deref(), Some("claude-opus-4.8"));
+    assert_eq!(
+        records[0].refusal_detail.as_deref(),
+        Some("CYBER: Cannot continue on 5.5.")
+    );
+    assert_eq!(records[0].stop_reason.as_deref(), Some("end_turn"));
+}
+
+#[tokio::test]
+async fn gateway_refusal_fallback_preserves_cost_ledger_metering() {
+    use crate::admin::{
+        AdminService, AdminState, ClientKeyManager, GroupManager, UsageAggregator,
+        costs::CostStore, create_admin_router,
+    };
+    use crate::model::refusal_fallback::{RefusalFallbackConfig, RefusalFallbackManager};
+
+    let directory = std::env::temp_dir().join(format!(
+        "kiro-costs-refusal-fallback-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    let mut f = fixture(Mode::RefusalFallbackCyber).await;
+    let cost_store = CostStore::open(directory.join("costs.db")).unwrap();
+    Arc::get_mut(f.state.kiro_provider.as_mut().unwrap())
+        .unwrap()
+        .set_cost_store(cost_store.clone());
+    let provider = f.state.kiro_provider.as_ref().unwrap().clone();
+    let credential_id = provider.token_manager().snapshot().entries[0].id;
+    let mgr = RefusalFallbackManager::new(RefusalFallbackConfig {
+        enabled: true,
+        session_ttl_secs: 0,
+        ..Default::default()
+    });
+    let state = f.state.clone().with_refusal_fallback(Some(mgr));
+
+    for stream in [true, false] {
+        let resp = post_messages(
+            axum::extract::State(state.clone()),
+            Extension(key()),
+            Json(
+                serde_json::from_value(json!({
+                    "model": "claude-opus-5.5",
+                    "max_tokens": 512,
+                    "stream": stream,
+                    "messages": [{ "role": "user", "content": "hello" }]
+                }))
+                .unwrap(),
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = body_string(resp).await;
+    }
+    cost_store.flush().await.unwrap();
+
+    let admin = AdminState::new(
+        "fixture-admin-only",
+        AdminService::new(provider.token_manager().clone(), vec!["fixture".into()])
+            .with_kiro_provider(provider),
+        Arc::new(ClientKeyManager::new()),
+        Arc::new(UsageAggregator::new()),
+        Arc::new(TraceStore::open_in_memory().unwrap()),
+        Arc::new(GroupManager::new()),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, create_admin_router(admin)).await.unwrap();
+    });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let now = chrono::Utc::now();
+    let report: serde_json::Value = client
+        .get(format!("{base}/costs/overview"))
+        .query(&[
+            ("from", (now - chrono::Duration::minutes(2)).to_rfc3339()),
+            ("to", (now + chrono::Duration::minutes(2)).to_rfc3339()),
+            ("credentialId", credential_id.to_string()),
+        ])
+        .header("x-api-key", "fixture-admin-only")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // 2 requests × (1 refused attempt without meteringEvent + 1 fallback attempt with 0.15 credits)
+    assert_eq!(report["totals"]["attempts"], 4, "{report}");
+    assert_eq!(report["totals"]["reportedCredits"], "0.3", "{report}");
+    assert_eq!(report["totals"]["partialMeteringCalls"], 0, "回退前后均不应误记为中断/部分计量: {report}");
+    assert_eq!(report["totals"]["missingMeteringCalls"], 2, "{report}");
+
+    server.abort();
+    let _ = server.await;
+    cost_store.shutdown().await.unwrap();
+    drop(cost_store);
+    drop(f);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[tokio::test]
+async fn gateway_refusal_fallback_skips_non_cyber_and_forwards_stop_details() {
+    use crate::model::refusal_fallback::{RefusalFallbackConfig, RefusalFallbackManager};
+
+    let f = fixture(Mode::RefusalFallbackBio).await;
+    let mgr = RefusalFallbackManager::new(RefusalFallbackConfig {
+        enabled: true,
+        session_ttl_secs: 900,
+        ..Default::default()
+    });
+    let state = f.state.clone().with_refusal_fallback(Some(mgr.clone()));
+
+    // 非流式：BIO 拒答绝不回退，并透传标准 stop_details
+    let non_stream_resp = post_messages(
+        axum::extract::State(state.clone()),
+        Extension(key()),
+        Json(
+            serde_json::from_value(json!({
+                "model": "claude-opus-5.5",
+                "max_tokens": 512,
+                "stream": false,
+                "messages": [{ "role": "user", "content": "hello" }]
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(non_stream_resp.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_str(&body_string(non_stream_resp).await).unwrap();
+    assert_eq!(body["stop_reason"], "refusal", "{body}");
+    assert_eq!(
+        body["stop_details"],
+        json!({
+            "type": "refusal",
+            "category": "bio",
+            "explanation": "Safety policy refusal."
+        }),
+        "{body}"
+    );
+    assert_eq!(f.calls.load(Ordering::Relaxed), 1, "BIO 不得触发回退");
+
+    // 流式：BIO 拒答同样绝不回退，并在 message_delta 中透传 stop_details
+    let stream_resp = post_messages(
+        axum::extract::State(state),
+        Extension(key()),
+        Json(
+            serde_json::from_value(json!({
+                "model": "claude-opus-5.5",
+                "max_tokens": 512,
+                "stream": true,
+                "messages": [{ "role": "user", "content": "hello" }]
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(stream_resp.status(), StatusCode::OK);
+    let events = parse_sse(&body_string(stream_resp).await);
+    let delta = events
+        .iter()
+        .find(|(ev, _)| ev == "message_delta")
+        .map(|(_, d)| d)
+        .unwrap();
+    assert_eq!(delta["delta"]["stop_reason"], "refusal", "{delta}");
+    assert_eq!(
+        delta["delta"]["stop_details"],
+        json!({
+            "type": "refusal",
+            "category": "bio",
+            "explanation": "Safety policy refusal."
+        }),
+        "{delta}"
+    );
+    assert_eq!(f.calls.load(Ordering::Relaxed), 2);
+    assert_eq!(mgr.stats().fallback_triggered, 0);
+}
+
+#[tokio::test]
+async fn gateway_refusal_fallback_skips_after_visible_text() {
+    use crate::model::refusal_fallback::{RefusalFallbackConfig, RefusalFallbackManager};
+
+    let f = fixture(Mode::RefusalFallbackAfterText).await;
+    let mgr = RefusalFallbackManager::new(RefusalFallbackConfig {
+        enabled: true,
+        session_ttl_secs: 900,
+        ..Default::default()
+    });
+    let state = f.state.clone().with_refusal_fallback(Some(mgr.clone()));
+
+    let resp = post_messages(
+        axum::extract::State(state),
+        Extension(key()),
+        Json(
+            serde_json::from_value(json!({
+                "model": "claude-opus-5.5",
+                "max_tokens": 512,
+                "stream": true,
+                "messages": [{ "role": "user", "content": "hello" }]
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let events = parse_sse(&body_string(resp).await);
+    assert!(sse_text(&events).contains("partial visible text"), "{events:?}");
+    let delta = events
+        .iter()
+        .find(|(ev, _)| ev == "message_delta")
+        .map(|(_, d)| d)
+        .unwrap();
+    assert_eq!(delta["delta"]["stop_reason"], "refusal", "{delta}");
+    assert_eq!(delta["delta"]["stop_details"]["category"], "cyber", "{delta}");
+    assert_eq!(f.calls.load(Ordering::Relaxed), 1, "已输出可见正文后不可回退");
+    assert_eq!(mgr.stats().fallback_triggered, 0);
+}
+
+#[tokio::test]
+async fn refusal_fallback_admin_config_api_validates_persists_and_hot_reloads() {
+    use crate::admin::{
+        AdminService, AdminState, ClientKeyManager, GroupManager, UsageAggregator,
+        create_admin_router,
+    };
+    use crate::model::refusal_fallback::RefusalFallbackManager;
+
+    let path = std::env::temp_dir().join(format!(
+        "refusal-fallback-api-{}.json",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::write(&path, "{}").unwrap();
+    let cfg = Config::load(&path).unwrap();
+    let fb_mgr = RefusalFallbackManager::new(cfg.refusal_fallback.clone());
+    let fixture = fixture_with_config(Mode::Reply(&["ok"]), cfg).await;
+    let manager = fixture.state.kiro_provider.as_ref().unwrap().token_manager();
+    let service = AdminService::new(manager.clone(), vec!["fixture".into()])
+        .with_refusal_fallback(Some(fb_mgr.clone()));
+    let state = AdminState::new(
+        "fixture-admin-only",
+        service,
+        Arc::new(ClientKeyManager::new()),
+        Arc::new(UsageAggregator::new()),
+        Arc::new(TraceStore::open_in_memory().unwrap()),
+        Arc::new(GroupManager::new()),
+    );
+    let app = create_admin_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://{}/config/refusal-fallback",
+        listener.local_addr().unwrap()
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 未鉴权必须返回 401
+    assert_eq!(
+        client.get(&url).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 默认配置
+    let initial: serde_json::Value = client
+        .get(&url)
+        .header("x-api-key", "fixture-admin-only")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(initial["enabled"], false);
+    assert_eq!(initial["models"]["claude-opus-5.5"], "claude-opus-4.8");
+    assert_eq!(initial["sessionTtlSecs"], 900);
+
+    // 校验非法配置：自环 / 互环 / 超长 TTL
+    for invalid in [
+        json!({"models": {"claude-opus-5.5": "claude-opus-5-5"}}),
+        json!({"models": {"claude-opus-5.5": "claude-opus-4.8", "claude-opus-4.8": "claude-opus-5.5"}}),
+        json!({"sessionTtlSecs": 999_999}),
+    ] {
+        let resp = client
+            .put(&url)
+            .header("x-api-key", "fixture-admin-only")
+            .json(&invalid)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{invalid}");
+    }
+
+    // 开启并修改 TTL，验证热更新与落盘持久化
+    let updated_resp = client
+        .put(&url)
+        .header("x-api-key", "fixture-admin-only")
+        .json(&json!({"enabled": true, "sessionTtlSecs": 600}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(updated_resp.status(), StatusCode::OK);
+    let updated: serde_json::Value = updated_resp.json().await.unwrap();
+    assert_eq!(updated["enabled"], true);
+    assert_eq!(updated["sessionTtlSecs"], 600);
+    assert_eq!(
+        fb_mgr.lookup_target_model("claude-opus-5.5").as_deref(),
+        Some("claude-opus-4.8")
+    );
+
+    let reloaded = Config::load(&path).unwrap();
+    assert!(reloaded.refusal_fallback.enabled);
+    assert_eq!(reloaded.refusal_fallback.session_ttl_secs, 600);
+
+    server.abort();
+    std::fs::remove_file(&path).unwrap();
 }

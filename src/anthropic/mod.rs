@@ -24,19 +24,19 @@
 
 pub mod cache_metering;
 mod code_execution;
-mod converter;
+pub(crate) mod converter;
 mod documents;
 mod handlers;
+pub(crate) mod middleware;
 mod identity;
 mod identity_guard;
-mod middleware;
 mod model_metadata;
 mod natural_style;
 mod observation;
 mod openai;
 mod output_recovery;
 mod responses;
-mod router;
+pub(crate) mod router;
 pub(crate) mod search_context;
 mod signature_compat;
 mod structured_rewrite;

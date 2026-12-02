@@ -186,11 +186,19 @@ async fn main() {
     });
     let token_manager = Arc::new(token_manager);
     token_manager.start_model_cache_warmer();
-    let kiro_provider = Arc::new(KiroProvider::new(
+    let mut kiro_provider = KiroProvider::new(
         token_manager.clone(),
         endpoints,
         config.default_endpoint.clone(),
-    ));
+    );
+    if config.cost_tracking_enabled {
+        let dir = token_manager.cache_dir().unwrap_or_else(|| ".".into());
+        match admin::costs::CostStore::open(dir.join("costs.db")) {
+            Ok(store) => kiro_provider.set_cost_store(store),
+            Err(error) => tracing::error!(%error, "账号成本账本无法打开"),
+        }
+    }
+    let kiro_provider = Arc::new(kiro_provider);
 
     // 初始化自定义模型注册表（启动时装载一次，运行期只读）
     model::custom_models::init(config.custom_models.clone());
@@ -371,18 +379,43 @@ async fn main() {
     let custom_headers_manager = model::custom_headers::CustomHeadersManager::new(
         config.custom_headers.clone(),
     );
+    let refusal_fallback_manager = model::refusal_fallback::RefusalFallbackManager::new(
+        config.refusal_fallback.clone(),
+    );
+    {
+        let fb_cfg = refusal_fallback_manager.config();
+        if fb_cfg.enabled {
+            tracing::info!(
+                rules = fb_cfg.models.len(),
+                session_ttl_secs = fb_cfg.session_ttl_secs,
+                "内容过滤拒答自动回退已开启"
+            );
+        }
+        let mgr = refusal_fallback_manager.clone();
+        tokio::spawn(async move {
+            let interval = std::time::Duration::from_secs(300);
+            loop {
+                tokio::time::sleep(interval).await;
+                mgr.evict_expired();
+            }
+        });
+    }
 
-    let anthropic_app = anthropic::create_router_with_shared_provider(
-        Some(kiro_provider.clone()),
+    let anthropic_state = anthropic::middleware::AppState::new(
         config.extract_thinking,
         config.tool_compatibility_mode,
+    )
+    .with_shared_kiro_provider(kiro_provider.clone())
+    .with_usage(
         Some(client_key_manager.clone()),
         Some(usage_recorder.clone()),
         Some(usage_aggregator.clone()),
-        Some(cache_meter.clone()),
-        trace_store.clone(),
-        Some(custom_headers_manager.clone()),
-    );
+    )
+    .with_cache_meter(Some(cache_meter.clone()))
+    .with_trace_store(trace_store.clone())
+    .with_custom_headers(Some(custom_headers_manager.clone()))
+    .with_refusal_fallback(Some(refusal_fallback_manager.clone()));
+    let anthropic_app = anthropic::router::create_router_with_state(anthropic_state);
 
     // 构建 Admin API 路由（配置了非空 adminApiKey 时启用）
     // 安全检查：空字符串被视为未配置，防止空 key 绕过认证
@@ -406,7 +439,8 @@ async fn main() {
                         Some(usage_recorder.clone()),
                     )
                     .with_cache_meter(cache_meter.clone())
-                    .with_custom_headers(Some(custom_headers_manager.clone()));
+                    .with_custom_headers(Some(custom_headers_manager.clone()))
+                    .with_refusal_fallback(Some(refusal_fallback_manager.clone()));
             // 账号的代理与 IP 管理对齐：未入池的自定义代理收进代理池并关联
             admin_service.migrate_credential_proxies();
             let admin_state = admin::AdminState::new(
@@ -468,12 +502,43 @@ async fn main() {
 
     let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
     // with_connect_info：把 TCP 对端地址注入请求扩展，直连部署下作为客户端 IP 的兜底
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .await
-    .unwrap();
+    let (stopping, stopped) = tokio::sync::oneshot::channel();
+    let server = async move {
+        axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
+            .with_graceful_shutdown(async move {
+                shutdown_signal().await;
+                tracing::info!("收到退出信号，停止接单并等待在途请求");
+                let _ = stopping.send(());
+            }).await
+    };
+    tokio::pin!(server);
+    tokio::select! {
+        result = &mut server => {
+            if let Err(error) = result { tracing::error!(%error, "HTTP 服务退出"); }
+        }
+        _ = stopped => {
+            match tokio::time::timeout(std::time::Duration::from_secs(30), &mut server).await {
+                Ok(Ok(())) => {},
+                Ok(Err(error)) => tracing::error!(%error, "HTTP 服务退出"),
+                Err(_) => tracing::warn!("在途请求未在 30 秒内结束，将记录未完成的成本采集"),
+            }
+        }
+    }
+    if let Some(store) = kiro_provider.cost_store()
+        && let Err(error) = store.shutdown().await {
+            tracing::error!(%error, "成本账本未能完成停机排空");
+    }
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("安装 SIGTERM 处理器失败");
+        tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
+    }
+    #[cfg(not(unix))]
+    { let _ = tokio::signal::ctrl_c().await; }
 }
 
 fn merge_environment_api_key(credentials: &mut Vec<KiroCredentials>, api_key: String) {

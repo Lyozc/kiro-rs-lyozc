@@ -47,6 +47,14 @@ pub enum ApiDomain {
 }
 
 impl ApiDomain {
+    /// Management APIs use a separate host from streaming requests on Kiro.
+    pub fn management_host(self, region: &str) -> String {
+        match self {
+            Self::Amazonaws => format!("q.{}.amazonaws.com", region),
+            Self::Kiro => format!("management.{}.kiro.dev", region),
+        }
+    }
+
     pub fn runtime_host(self, region: &str) -> String {
         match self {
             Self::Amazonaws => format!("q.{}.amazonaws.com", region),
@@ -310,6 +318,24 @@ pub struct Config {
     #[serde(default = "default_account_throttle_cooldown_secs")]
     pub account_throttle_cooldown_secs: u64,
 
+    /// 同一凭据在 `account_throttle_hit_window_secs` 窗口内累计多少次账号级 429
+    /// 才进入冷却（默认 1 = 首次命中即冷却，保持原有行为）。
+    ///
+    /// 设为 2 以上时，前几次账号级 429 不会冷却凭据，而是退避
+    /// `account_throttle_retry_delay_ms` 后继续重试；任意一次成功或窗口过期都会
+    /// 清零计数。用于吸收上游偶发的短时限流，避免单个 429 就把账号踢出调度。
+    #[serde(default = "default_account_throttle_min_hits")]
+    pub account_throttle_min_hits: u32,
+
+    /// 未达到 `account_throttle_min_hits` 时，同一请求重试前的退避毫秒数
+    /// （默认 800）。范围 0..=60000。
+    #[serde(default = "default_account_throttle_retry_delay_ms")]
+    pub account_throttle_retry_delay_ms: u64,
+
+    /// 账号级 429 命中计数的滑动窗口（秒，默认 60）。范围 1..=3600。
+    #[serde(default = "default_account_throttle_hit_window_secs")]
+    pub account_throttle_hit_window_secs: u64,
+
     /// 普通模型 API 429 是否由中转侧自动重试（默认 true）。
     ///
     /// 仅控制不需要切换凭据的容量类 429（如 `INSUFFICIENT_MODEL_CAPACITY`）。
@@ -474,6 +500,10 @@ pub struct Config {
     #[serde(default = "default_trace_enabled")]
     pub trace_enabled: bool,
 
+    /// 采集上游用量并启用独立的账号成本账本。
+    #[serde(default)]
+    pub cost_tracking_enabled: bool,
+
     /// 请求链路追踪记录保留天数（默认 7）。后台任务每天清理超期记录。
     #[serde(default = "default_trace_retention_days")]
     pub trace_retention_days: u32,
@@ -511,6 +541,14 @@ pub struct Config {
     /// 键（header name）完全自定义；值（header value）支持变量插值（如 `{trace_id}`, `{model}` 等）。
     #[serde(default = "crate::model::custom_headers::default_custom_headers")]
     pub custom_headers: Vec<crate::model::custom_headers::CustomHeaderRule>,
+
+    /// 上游内容过滤拒答（CONTENT_FILTERED）自动回退配置（默认关闭，可选开启）。
+    ///
+    /// 开启后，当映射中的源模型（默认预置 `claude-opus-5.5 -> claude-opus-4.8`）在尚未输出
+    /// 正文/工具调用前收到 `CONTENT_FILTERED`（空类别或 `CYBER`）时，自动回退到目标模型重试一次，
+    /// 并可按 `sessionTtlSecs` 为同一会话建立短 TTL 粘性回退。
+    #[serde(default)]
+    pub refusal_fallback: crate::model::refusal_fallback::RefusalFallbackConfig,
 
     /// 配置文件路径（运行时元数据，不写入 JSON）
     #[serde(skip)]
@@ -582,6 +620,18 @@ fn default_account_throttle_failover() -> bool {
 
 fn default_account_throttle_cooldown_secs() -> u64 {
     30 * 60
+}
+
+fn default_account_throttle_min_hits() -> u32 {
+    1
+}
+
+fn default_account_throttle_retry_delay_ms() -> u64 {
+    800
+}
+
+fn default_account_throttle_hit_window_secs() -> u64 {
+    60
 }
 
 fn default_model_api_429_retry_enabled() -> bool {
@@ -688,6 +738,9 @@ impl Default for Config {
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
             account_throttle_failover: default_account_throttle_failover(),
             account_throttle_cooldown_secs: default_account_throttle_cooldown_secs(),
+            account_throttle_min_hits: default_account_throttle_min_hits(),
+            account_throttle_retry_delay_ms: default_account_throttle_retry_delay_ms(),
+            account_throttle_hit_window_secs: default_account_throttle_hit_window_secs(),
             model_api_429_retry_enabled: default_model_api_429_retry_enabled(),
             account_rpm_limit_enabled: default_account_rpm_limit_enabled(),
             account_rpm_limit: default_account_rpm_limit(),
@@ -711,6 +764,7 @@ impl Default for Config {
             cache_metering_flush_interval_secs: None,
             cache_metering_miss_diagnostics: None,
             trace_enabled: default_trace_enabled(),
+            cost_tracking_enabled: false,
             trace_retention_days: default_trace_retention_days(),
             usage_log_retention_days: default_usage_log_retention_days(),
             endpoints: HashMap::new(),
@@ -718,6 +772,7 @@ impl Default for Config {
             protocol_compatibility: ProtocolCompatibilityConfig::default(),
             credential_metadata_schema: None,
             custom_headers: crate::model::custom_headers::default_custom_headers(),
+            refusal_fallback: crate::model::refusal_fallback::RefusalFallbackConfig::default(),
             config_path: None,
         }
     }
@@ -1093,5 +1148,70 @@ mod tests {
         let explicit: Config =
             serde_json::from_str(r#"{"invertPriority": true}"#).unwrap();
         assert!(explicit.invert_priority);
+    }
+
+    #[test]
+    fn account_throttle_hit_policy_defaults_and_explicit_values() {
+        let default = Config::default();
+        assert_eq!(default.account_throttle_min_hits, 1);
+        assert_eq!(default.account_throttle_retry_delay_ms, 800);
+        assert_eq!(default.account_throttle_hit_window_secs, 60);
+
+        let config: Config = serde_json::from_str(
+            r#"{
+                "accountThrottleMinHits": 3,
+                "accountThrottleRetryDelayMs": 1500,
+                "accountThrottleHitWindowSecs": 120
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(config.account_throttle_min_hits, 3);
+        assert_eq!(config.account_throttle_retry_delay_ms, 1500);
+        assert_eq!(config.account_throttle_hit_window_secs, 120);
+    }
+
+    #[test]
+    fn refusal_fallback_defaults_and_roundtrips() {
+        for config in [Config::default(), serde_json::from_str("{}").unwrap()] {
+            assert!(!config.refusal_fallback.enabled);
+            assert_eq!(
+                config
+                    .refusal_fallback
+                    .models
+                    .get("claude-opus-5.5")
+                    .map(String::as_str),
+                Some("claude-opus-4.8")
+            );
+            assert_eq!(config.refusal_fallback.session_ttl_secs, 900);
+        }
+
+        let explicit: Config = serde_json::from_str(
+            r#"{
+                "refusalFallback": {
+                    "enabled": true,
+                    "models": { "claude-opus-5.5": "claude-opus-5" },
+                    "sessionTtlSecs": 300
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(explicit.refusal_fallback.enabled);
+        assert_eq!(
+            explicit
+                .refusal_fallback
+                .models
+                .get("claude-opus-5.5")
+                .map(String::as_str),
+            Some("claude-opus-5")
+        );
+        assert_eq!(explicit.refusal_fallback.session_ttl_secs, 300);
+
+        let serialized = serde_json::to_value(&explicit).unwrap();
+        assert_eq!(serialized["refusalFallback"]["enabled"], true);
+        assert_eq!(
+            serialized["refusalFallback"]["models"]["claude-opus-5.5"],
+            "claude-opus-5"
+        );
+        assert_eq!(serialized["refusalFallback"]["sessionTtlSecs"], 300);
     }
 }
