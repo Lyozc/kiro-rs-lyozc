@@ -327,3 +327,20 @@ async fn updater_archive_and_checksum_requests_use_proxy_authentication() {
         assert!(!request.contains("synthetic-github-token"));
     }
 }
+
+#[test]
+fn updater_targets_fork_repository_releases() {
+    assert_eq!(GITHUB_REPO, "Lyozc/kiro-rs-lyozc");
+    assert_eq!(
+        latest_release_api_url(),
+        "https://api.github.com/repos/Lyozc/kiro-rs-lyozc/releases/latest"
+    );
+    assert_eq!(
+        release_download_base_url("0.9.11"),
+        "https://github.com/Lyozc/kiro-rs-lyozc/releases/download/v0.9.11"
+    );
+    assert_eq!(
+        release_download_base_url("v0.9.11"),
+        "https://github.com/Lyozc/kiro-rs-lyozc/releases/download/v0.9.11"
+    );
+}

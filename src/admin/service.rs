@@ -671,10 +671,6 @@ fn subscription_type_from_title(title: Option<&str>) -> &'static str {
     }
 }
 
-/// GitHub Release 仓库名（owner/repo）。
-/// 在线更新所需的版本号、changelog、二进制资产都从这里取。
-const GITHUB_RELEASES_REPO: &str = "ZyphrZero/kiro.rs";
-
 impl AdminService {
     pub fn new(
         token_manager: Arc<MultiTokenManager>,
@@ -3179,10 +3175,7 @@ impl AdminService {
     }
 
     async fn fetch_latest_release(&self) -> Result<UpdateCheckInfo, AdminServiceError> {
-        let url = format!(
-            "https://api.github.com/repos/{}/releases/latest",
-            GITHUB_RELEASES_REPO
-        );
+        let url = super::binary_update::latest_release_api_url();
         let token = self.update_config.lock().github_token.clone();
         let proxy = self.token_manager.proxy();
         let client = super::binary_update::build_http_client(proxy.as_ref())?;

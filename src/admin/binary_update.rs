@@ -24,7 +24,20 @@ use crate::http_client::ProxyConfig;
 const MAX_DOWNLOAD_BYTES: u64 = 200 * 1024 * 1024;
 
 /// GitHub Releases 仓库 owner/repo。
-const GITHUB_REPO: &str = "ZyphrZero/kiro.rs";
+/// 在线更新所需的版本号、changelog 与二进制资产统一从该仓库获取。
+pub(super) const GITHUB_REPO: &str = "Lyozc/kiro-rs-lyozc";
+
+pub(super) fn latest_release_api_url() -> String {
+    format!("https://api.github.com/repos/{}/releases/latest", GITHUB_REPO)
+}
+
+fn release_download_base_url(version: &str) -> String {
+    format!(
+        "https://github.com/{}/releases/download/v{}",
+        GITHUB_REPO,
+        version.trim().trim_start_matches('v')
+    )
+}
 
 /// release 包内（解压后）二进制文件名。Linux/macOS 是 `kiro-rs`，
 /// Windows 是 `kiro-rs.exe`。
@@ -102,11 +115,7 @@ pub async fn download_release_binary(
     dest: &Path,
 ) -> Result<(), AdminServiceError> {
     let archive = archive_filename(version)?;
-    let base = format!(
-        "https://github.com/{}/releases/download/v{}",
-        GITHUB_REPO,
-        version.trim().trim_start_matches('v')
-    );
+    let base = release_download_base_url(version);
     let archive_url = format!("{}/{}", base, archive);
     let checksums_url = format!("{}/SHA256SUMS.txt", base);
 
