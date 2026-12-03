@@ -1634,7 +1634,7 @@ impl AdminService {
             .token_manager
             .get_available_models_for(id)
             .await
-            .map_err(|e| self.classify_balance_error(e, id))?;
+            .map_err(|error| self.classify_model_list_error(error, id))?;
 
         Ok(available_models_response(
             id,
@@ -1658,7 +1658,7 @@ impl AdminService {
             .token_manager
             .get_available_models_for_current()
             .await
-            .map_err(|error| self.classify_balance_error(error, snapshot.current_id))?;
+            .map_err(|error| self.classify_model_list_error(error, snapshot.current_id))?;
 
         let selection_mode = if is_balanced {
             ModelSelectionMode::Balanced
@@ -3989,6 +3989,15 @@ impl AdminService {
         } else {
             AdminServiceError::InternalError(msg)
         }
+    }
+
+    fn classify_model_list_error(&self, error: anyhow::Error, id: u64) -> AdminServiceError {
+        if error.to_string().contains("Invalid profileArn") {
+            return AdminServiceError::BadRequest(
+                "上游不接受该凭据的 Profile ARN，无法查询可用模型".to_string(),
+            );
+        }
+        self.classify_balance_error(error, id)
     }
 
     /// 分类余额查询错误（可能涉及上游 API 调用）

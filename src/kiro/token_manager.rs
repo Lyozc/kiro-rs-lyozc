@@ -23,7 +23,7 @@ use crate::kiro::kiro_version::USAGE_API_KIRO_VERSION;
 use crate::kiro::machine_id;
 use crate::kiro::model::available_models::{ListAvailableModelsResponse, UpstreamModel};
 use crate::kiro::model::available_profiles::ListAvailableProfilesResponse;
-use crate::kiro::model::credentials::KiroCredentials;
+use crate::kiro::model::credentials::{BUILDER_ID_PROFILE_ARN, KiroCredentials};
 use crate::kiro::model::token_refresh::{
     ExternalIdpTokenResponse, IdcRefreshRequest, IdcRefreshResponse, RefreshRequest,
     RefreshResponse,
@@ -530,23 +530,38 @@ fn profile_arn_query(profile_arn: Option<&str>) -> String {
     }
 }
 
-/// 用量类接口的 403 回退候选：每个区域端点先带真实 profileArn 试，再退回不带。
-///
-/// Enterprise / IdC 账号缺 profileArn 会被上游拒（`403 User is not authorized
-/// to make this call.`）；BuilderID 占位符已由 `effective_profile_arn` 过滤，
-/// 这类账号只有「不带」一种形态，行为与加此参数前一致。
-fn usage_api_attempts<'a>(
-    credentials: &'a KiroCredentials,
+/// 每个区域端点先尝试指定的 profileArn，再尝试不带 profileArn。
+fn rest_api_attempts<'a>(
+    profile_arn: Option<&'a str>,
     candidates: &[&'static str],
 ) -> Vec<(&'static str, Option<&'a str>)> {
     let mut attempts = Vec::with_capacity(candidates.len() * 2);
     for region in candidates {
-        if let Some(arn) = credentials.effective_profile_arn() {
+        if let Some(arn) = profile_arn {
             attempts.push((*region, Some(arn)));
         }
         attempts.push((*region, None));
     }
     attempts
+}
+
+fn is_builder_id_without_profile(credentials: &KiroCredentials) -> bool {
+    let is_builder_id = match credentials.provider.as_deref().map(str::trim) {
+        Some(provider) if !provider.is_empty() => provider.eq_ignore_ascii_case("BuilderId"),
+        _ => {
+            credentials.start_url.as_deref() == Some(crate::kiro::auth::idc::BUILDER_ID_START_URL)
+        }
+    };
+    is_builder_id
+        && credentials.token_type_header().is_none()
+        && credentials.effective_profile_arn().is_none()
+}
+
+fn model_list_profile_arn(credentials: &KiroCredentials) -> Option<&str> {
+    // ListAvailableModels accepts the Builder ID placeholder and rejects a missing profileArn.
+    credentials.effective_profile_arn().or_else(|| {
+        is_builder_id_without_profile(credentials).then_some(BUILDER_ID_PROFILE_ARN)
+    })
 }
 
 /// 判断带真实 profileArn 的用量请求是否应回退到旧版无 ARN 形态。
@@ -610,6 +625,14 @@ pub(crate) async fn get_usage_limits(
     token: &str,
     proxy: Option<&ProxyConfig>,
 ) -> anyhow::Result<UsageLimitsResponse> {
+    // Kiro management rejects profile-less Builder ID balances with Invalid profileArn.
+    // The AWS balance endpoint accepts the same credential without a profile parameter.
+    let api_domain = if api_domain == ApiDomain::Kiro && is_builder_id_without_profile(credentials) {
+        ApiDomain::Amazonaws
+    } else {
+        api_domain
+    };
+
     match get_usage_limits_with_version(
         credentials,
         config,
@@ -666,7 +689,7 @@ async fn get_usage_limits_with_version(
 
     let client = build_client(proxy, 60, config.tls_backend).map_err(|e| (false, e))?;
 
-    let attempts = usage_api_attempts(credentials, &candidates);
+    let attempts = rest_api_attempts(credentials.effective_profile_arn(), &candidates);
 
     let mut last_error: Option<String> = None;
     for (idx, (region, profile_arn)) in attempts.iter().enumerate() {
@@ -758,7 +781,7 @@ async fn get_usage_limits_with_version(
 ///
 /// 上游接口：`GET https://q.{api_region}.amazonaws.com/ListAvailableModels?origin=AI_EDITOR`
 /// 以该凭据的上游返回值为准，不根据订阅名称推断模型权限。
-/// 请求头与构造方式与 [`get_usage_limits`] 完全一致。
+/// 对没有真实 Profile ARN 的 Builder ID 使用该登录类型的默认 ARN。
 pub(crate) async fn get_available_models(
     credentials: &KiroCredentials,
     config: &Config,
@@ -787,7 +810,7 @@ pub(crate) async fn get_available_models(
 
     let client = build_client(proxy, 60, config.tls_backend)?;
 
-    let attempts = usage_api_attempts(credentials, &candidates);
+    let attempts = rest_api_attempts(model_list_profile_arn(credentials), &candidates);
 
     let mut last_error: Option<String> = None;
     for (idx, (region, profile_arn)) in attempts.iter().enumerate() {
@@ -8416,7 +8439,7 @@ mod tests {
 
         // 每个区域端点先试带 ARN，遇到兼容性错误时回退到不带
         assert_eq!(
-            usage_api_attempts(&credentials, &["us-east-1", "eu-central-1"]),
+            rest_api_attempts(arn, &["us-east-1", "eu-central-1"]),
             vec![
                 ("us-east-1", arn),
                 ("us-east-1", None),
@@ -8424,6 +8447,30 @@ mod tests {
                 ("eu-central-1", None),
             ]
         );
+    }
+
+    #[test]
+    fn model_list_sends_builder_id_profile_where_balance_omits_it() {
+        let mut credentials = KiroCredentials {
+            provider: Some("BuilderId".into()),
+            auth_method: Some("idc".into()),
+            profile_arn: Some(BUILDER_ID_PROFILE_ARN.into()),
+            ..Default::default()
+        };
+        let host = "management.us-east-1.kiro.dev";
+        let cases = rest_api_attempts(model_list_profile_arn(&credentials), &["us-east-1"]);
+        let encoded_profile = urlencoding::encode(BUILDER_ID_PROFILE_ARN);
+        assert_eq!(
+            available_models_url(host, cases[0].1),
+            format!("https://{host}/ListAvailableModels?origin=AI_EDITOR&profileArn={encoded_profile}")
+        );
+        assert_eq!(cases.get(1), Some(&("us-east-1", None)));
+        assert_eq!(credentials.effective_profile_arn(), None);
+
+        credentials.provider = Some("Enterprise".into());
+        assert_eq!(model_list_profile_arn(&credentials), None);
+        credentials.profile_arn = Some("arn:aws:codewhisperer:us-east-1:123456789012:profile/EXAMPLE".into());
+        assert_eq!(model_list_profile_arn(&credentials), credentials.profile_arn.as_deref());
     }
 
     #[test]
@@ -8497,7 +8544,7 @@ mod tests {
         // 占位符被过滤，只剩「不带 ARN」一种形态：与加此参数前的行为一致
         assert_eq!(credentials.effective_profile_arn(), None);
         assert_eq!(
-            usage_api_attempts(&credentials, &["us-east-1", "eu-central-1"]),
+            rest_api_attempts(credentials.effective_profile_arn(), &["us-east-1", "eu-central-1"]),
             vec![("us-east-1", None), ("eu-central-1", None)]
         );
         assert_eq!(
@@ -10596,7 +10643,65 @@ mod tests {
 #[cfg(test)]
 mod management_transport_tests {
     use super::*;
+    use crate::kiro::auth::idc::BUILDER_ID_START_URL;
+    use crate::kiro::model::credentials::BUILDER_ID_PROFILE_ARN;
+    use std::time::Duration;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn builder_id_balance_without_real_profile_uses_aws_management_host() {
+        const REAL_PROFILE: &str = "arn:aws:codewhisperer:us-east-1:123456789012:profile/EXAMPLE";
+        const AWS_HOST: &str = "q.us-east-1.amazonaws.com";
+        const KIRO_HOST: &str = "management.us-east-1.kiro.dev";
+        let cases = [
+            (Some("BuilderId"), None, Some(BUILDER_ID_PROFILE_ARN), AWS_HOST),
+            (None, Some(BUILDER_ID_START_URL), None, AWS_HOST),
+            (Some("BuilderId"), None, Some(REAL_PROFILE), KIRO_HOST),
+            (Some("Enterprise"), None, Some(BUILDER_ID_PROFILE_ARN), KIRO_HOST),
+        ];
+        let config = Config::default();
+        for (provider, start_url, profile_arn, expected_host) in cases {
+            let credentials = KiroCredentials {
+                auth_method: Some("idc".into()),
+                auth_region: Some("us-east-1".into()),
+                provider: provider.map(str::to_owned),
+                start_url: start_url.map(str::to_owned),
+                profile_arn: profile_arn.map(str::to_owned),
+                ..KiroCredentials::default()
+            };
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy = ProxyConfig::new(format!("http://{}", listener.local_addr().unwrap()));
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert_eq!(line, format!("CONNECT {expected_host}:443 HTTP/1.1\r\n"));
+                stream
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+            });
+            let request = get_usage_limits(
+                &credentials,
+                &config,
+                ApiDomain::Kiro,
+                "fixture-token",
+                Some(&proxy),
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_secs(5), request)
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
+            tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn management_requests_use_selected_domain_and_region() {
