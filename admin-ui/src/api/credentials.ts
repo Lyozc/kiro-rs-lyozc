@@ -600,6 +600,7 @@ export async function setApiDomain(domain: ApiDomain): Promise<{ domain: ApiDoma
 export interface AccountThrottleConfig {
   failover: boolean
   cooldownSecs: number
+  refusalCooldownSecs: number
   /** 窗口内累计多少次账号级 429 才冷却；1 表示首次命中即冷却 */
   minHits: number
   /** 未达阈值时重试前的退避毫秒数 */

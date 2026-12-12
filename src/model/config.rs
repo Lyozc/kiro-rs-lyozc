@@ -318,6 +318,10 @@ pub struct Config {
     #[serde(default = "default_account_throttle_cooldown_secs")]
     pub account_throttle_cooldown_secs: u64,
 
+    /// 上游返回 CONTENT_FILTERED 后跳过触发拒答的凭据时长（秒，0 关闭）。
+    #[serde(default)]
+    pub refusal_cooldown_secs: u64,
+
     /// 同一凭据在 `account_throttle_hit_window_secs` 窗口内累计多少次账号级 429
     /// 才进入冷却（默认 1 = 首次命中即冷却，保持原有行为）。
     ///
@@ -738,6 +742,7 @@ impl Default for Config {
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
             account_throttle_failover: default_account_throttle_failover(),
             account_throttle_cooldown_secs: default_account_throttle_cooldown_secs(),
+            refusal_cooldown_secs: 0,
             account_throttle_min_hits: default_account_throttle_min_hits(),
             account_throttle_retry_delay_ms: default_account_throttle_retry_delay_ms(),
             account_throttle_hit_window_secs: default_account_throttle_hit_window_secs(),
@@ -1168,6 +1173,23 @@ mod tests {
         assert_eq!(config.account_throttle_min_hits, 3);
         assert_eq!(config.account_throttle_retry_delay_ms, 1500);
         assert_eq!(config.account_throttle_hit_window_secs, 120);
+    }
+
+    #[test]
+    fn refusal_cooldown_defaults_and_roundtrips() {
+        let default = Config::default();
+        assert_eq!(default.refusal_cooldown_secs, 0);
+        assert_eq!(
+            serde_json::from_str::<Config>("{}").unwrap().refusal_cooldown_secs,
+            0
+        );
+        let configured: Config =
+            serde_json::from_str(r#"{"refusalCooldownSecs": 120}"#).unwrap();
+        assert_eq!(configured.refusal_cooldown_secs, 120);
+        assert_eq!(
+            serde_json::to_value(configured).unwrap()["refusalCooldownSecs"],
+            120
+        );
     }
 
     #[test]

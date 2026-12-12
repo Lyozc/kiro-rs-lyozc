@@ -93,6 +93,7 @@ async fn live_tool_modes_preserve_input_and_measure_streaming_without_execution(
                     group: None,
                     key_source: TraceKeySource::MasterApiKey,
                     client_ip: None,
+                    refusal_capture: None,
                 }),
                 Json(serde_json::from_value(payload).unwrap()),
             ),

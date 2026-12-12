@@ -2,18 +2,23 @@
 
 use axum::{
     body::{Body, Bytes, to_bytes},
-    http::{Request, StatusCode},
+    extract::{FromRequest, OriginalUri},
+    http::{Method, Request, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
 };
 use futures::{StreamExt, stream};
 use serde_json::Value;
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 use crate::admin::{
     SharedTraceStore,
-    observations::{BODY_LIMIT, FeatureLabel, ObservationSummary},
+    observations::{BODY_LIMIT, FeatureLabel, ObservationSummary, ObservedRefusal},
 };
+
+use super::middleware::KeyContext;
+
+pub(crate) type RefusalCapture = Arc<parking_lot::Mutex<Option<ObservedRefusal>>>;
 
 pub(super) fn classify(payload: &Value) -> Vec<FeatureLabel> {
     let mut labels = Vec::new();
@@ -177,9 +182,25 @@ fn preview(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&prefix[..end]).into_owned()
 }
 
+fn describe_request(summary: &mut ObservationSummary, bytes: &[u8]) {
+    const CLASSIFICATION_LIMIT: usize = 8 * 1024 * 1024;
+    if bytes.len() <= CLASSIFICATION_LIMIT
+        && let Ok(payload) = serde_json::from_slice::<Value>(bytes)
+    {
+        summary.model = payload
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        summary.labels = classify(&payload);
+    }
+}
+
 struct ResponseCapture {
     store: SharedTraceStore,
     summary: ObservationSummary,
+    refusal: RefusalCapture,
+    request_preview: Bytes,
+    observed_all: bool,
     bytes: Vec<u8>,
     started: Instant,
 }
@@ -195,6 +216,17 @@ impl ResponseCapture {
 
 impl Drop for ResponseCapture {
     fn drop(&mut self) {
+        self.summary.refusal = self.refusal.lock().take();
+        if !self.observed_all && self.summary.refusal.is_none() {
+            return;
+        }
+        if self.summary.model.is_none() {
+            self.summary.model = self
+                .summary
+                .refusal
+                .as_ref()
+                .map(|refusal| refusal.model.clone());
+        }
         if self.summary.state == "running" {
             self.summary.state = "interrupted".to_owned();
         }
@@ -203,8 +235,20 @@ impl Drop for ResponseCapture {
         let body = preview(&self.bytes);
         let summary = self.summary.clone();
         let store = self.store.clone();
+        let observed_all = self.observed_all;
+        let request_preview = std::mem::take(&mut self.request_preview);
         let save = move || {
-            if let Err(error) = store.finish_observation(&summary, &body) {
+            let result = if summary.refusal.is_some() {
+                let mut summary = summary;
+                if !observed_all && !summary.request_truncated {
+                    describe_request(&mut summary, &request_preview);
+                }
+                // A provisional observation can be evicted while the request runs.
+                store.insert_observation(&summary, &preview(&request_preview), &body)
+            } else {
+                store.finish_observation(&summary, &body)
+            };
+            if let Err(error) = result {
                 tracing::warn!("保存观察响应失败: {}", error);
             }
         };
@@ -218,42 +262,61 @@ impl Drop for ResponseCapture {
 
 pub async fn observe_request(
     store: Option<SharedTraceStore>,
-    key_id: u64,
-    request: Request<Body>,
+    mut key: KeyContext,
+    mut request: Request<Body>,
     next: Next,
 ) -> Response {
+    let key_id = key.key_id;
     let Some(store) = store else {
+        request.extensions_mut().insert(key);
         return next.run(request).await;
     };
     let config = store.observation_config();
-    if !config.enabled || config.key_id != Some(key_id) {
+    let observe_all = config.enabled && config.key_id == Some(key_id);
+    let path = request
+        .extensions()
+        .get::<OriginalUri>()
+        .map_or_else(|| request.uri().path(), |uri| uri.0.path());
+    let observe_refusal = config.auto_log_refusals
+        && request.method() == Method::POST
+        && matches!(
+            path,
+            "/v1/messages" | "/cc/v1/messages" | "/v1/chat/completions" | "/v1/responses"
+        );
+    if !observe_all && !observe_refusal {
+        request.extensions_mut().insert(key);
         return next.run(request).await;
     }
+    let path = path.to_owned();
     let started = Instant::now();
-    let path = request.uri().path().to_owned();
+    let refusal = RefusalCapture::default();
+    key.refusal_capture = Some(refusal.clone());
+    request.extensions_mut().insert(key);
     let (parts, body) = request.into_parts();
-    let bytes = match to_bytes(body, 50 * 1024 * 1024).await {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            return (StatusCode::BAD_REQUEST, "无法读取请求正文或正文超过 50 MiB").into_response();
+    let bytes = if observe_all {
+        match to_bytes(body, 50 * 1024 * 1024).await {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return (StatusCode::BAD_REQUEST, "无法读取请求正文或正文超过 50 MiB").into_response();
+            }
+        }
+    } else {
+        let mut body_request = Request::new(body);
+        // Honor the same body limit the route's JSON extractor receives.
+        *body_request.extensions_mut() = parts.extensions.clone();
+        let result = Bytes::from_request(body_request, &()).await;
+        match result {
+            Ok(bytes) => bytes,
+            Err(error) => return error.into_response(),
         }
     };
-    let payload = if bytes.len() <= 8 * 1024 * 1024 {
-        serde_json::from_slice::<Value>(&bytes).ok()
-    } else {
-        None
-    };
-    let summary = ObservationSummary {
+    let mut summary = ObservationSummary {
         id: uuid::Uuid::new_v4().to_string(),
         ts: chrono::Utc::now().to_rfc3339(),
         key_id,
         path,
-        model: payload
-            .as_ref()
-            .and_then(|value| value.get("model"))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        labels: payload.as_ref().map(classify).unwrap_or_default(),
+        model: None,
+        labels: Vec::new(),
         state: "running".to_owned(),
         status_code: None,
         content_type: None,
@@ -262,27 +325,35 @@ pub async fn observe_request(
         request_truncated: bytes.len() > BODY_LIMIT,
         response_bytes: 0,
         response_truncated: false,
+        refusal: None,
     };
-    let request_body = preview(&bytes);
-    let initial = summary.clone();
-    let writer = store.clone();
-    let saved = tokio::task::spawn_blocking(move || {
-        writer.begin_observation(&initial, &request_body)?;
-        Ok::<_, rusqlite::Error>(ResponseCapture {
-            store: writer,
-            summary: initial,
-            bytes: Vec::new(),
-            started,
+    let request_preview = Bytes::copy_from_slice(&bytes[..bytes.len().min(BODY_LIMIT)]);
+    let observed_all = if observe_all {
+        describe_request(&mut summary, &bytes);
+        let request_body = preview(&request_preview);
+        let initial = summary.clone();
+        let writer = store.clone();
+        let saved = tokio::task::spawn_blocking(move || {
+            writer.begin_observation(&initial, &request_body)
         })
-    })
-    .await;
-    let request = Request::from_parts(parts, Body::from(bytes));
-    let mut capture = match saved {
-        Ok(Ok(capture)) => capture,
-        _ => {
+        .await;
+        let saved = matches!(saved, Ok(Ok(())));
+        if !saved {
             tracing::warn!("记录观察请求失败，继续转发");
-            return next.run(request).await;
         }
+        saved
+    } else {
+        false
+    };
+    let request = Request::from_parts(parts, Body::from(bytes));
+    let mut capture = ResponseCapture {
+        store,
+        summary,
+        refusal,
+        request_preview,
+        observed_all,
+        bytes: Vec::new(),
+        started,
     };
     // Guard exists across the await, so cancellation while awaiting headers is recorded too.
     let response = next.run(request).await;
@@ -399,7 +470,7 @@ mod tests {
     async fn wait_finished(store: &TraceStore) -> crate::admin::observations::ObservationDetail {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            let list = store.list_observations(None, 10, 0).unwrap().0;
+            let list = store.list_observations(None, false, 10, 0).unwrap().0;
             if let Some(item) = list.first().filter(|item| item.state != "running") {
                 return store.observation_detail(&item.id).unwrap().unwrap();
             }
@@ -419,6 +490,7 @@ mod tests {
             .set_observation_config(ObservationConfig {
                 enabled: true,
                 key_id: Some(key_id),
+                auto_log_refusals: false,
             })
             .unwrap();
         let state = super::super::middleware::AppState::new(true, ToolCompatibilityMode::Raw)
@@ -460,7 +532,7 @@ mod tests {
         let mut chunks = response.bytes_stream();
         assert_eq!(chunks.next().await.unwrap().unwrap().as_ref(), payload);
         assert_eq!(
-            store.list_observations(None, 10, 0).unwrap().0[0].state,
+            store.list_observations(None, false, 10, 0).unwrap().0[0].state,
             "running"
         );
         let mut result = Vec::from(payload.as_slice());
@@ -481,11 +553,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(store.list_observations(None, 10, 0).unwrap().1, 1);
+        assert_eq!(store.list_observations(None, false, 10, 0).unwrap().1, 1);
         store
             .set_observation_config(ObservationConfig {
                 enabled: false,
                 key_id: Some(key_id),
+                auto_log_refusals: false,
             })
             .unwrap();
         client
@@ -498,7 +571,7 @@ mod tests {
             .bytes()
             .await
             .unwrap();
-        assert_eq!(store.list_observations(None, 10, 0).unwrap().1, 1);
+        assert_eq!(store.list_observations(None, false, 10, 0).unwrap().1, 1);
         server.abort();
     }
 
@@ -520,11 +593,15 @@ mod tests {
             request_truncated: false,
             response_bytes: 0,
             response_truncated: false,
+            refusal: None,
         };
         store.begin_observation(&summary, "{}").unwrap();
         let mut capture = ResponseCapture {
             store: store.clone(),
             summary,
+            refusal: RefusalCapture::default(),
+            request_preview: Bytes::new(),
+            observed_all: true,
             bytes: vec![],
             started: Instant::now(),
         };

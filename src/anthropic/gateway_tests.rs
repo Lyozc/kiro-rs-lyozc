@@ -997,6 +997,7 @@ fn key() -> KeyContext {
         group: None,
         key_source: TraceKeySource::MasterApiKey,
         client_ip: None,
+        refusal_capture: None,
     }
 }
 
@@ -1310,6 +1311,7 @@ async fn client_key_usage(
         group: None,
         key_source: TraceKeySource::ClientKey,
         client_ip: None,
+        refusal_capture: None,
     };
     let response = post_messages(
         axum::extract::State(state.clone()),
@@ -1404,7 +1406,7 @@ async fn gateway_key_without_cache_metering_reports_full_input() {
 
 async fn cache_read_limit_message(state: &AppState, key_id: u64, cc: bool, payload: serde_json::Value) -> serde_json::Value {
     let streaming = payload["stream"].as_bool().unwrap_or(false);
-    let context = KeyContext { key_id, group: None, key_source: TraceKeySource::ClientKey, client_ip: None };
+    let context = KeyContext { key_id, key_source: TraceKeySource::ClientKey, ..key() };
     let payload = Json(serde_json::from_value(payload).unwrap());
     let response = if cc {
         post_messages_cc(axum::extract::State(state.clone()), Extension(context), payload).await
@@ -3471,6 +3473,121 @@ async fn gateway_chat_tool_arguments_and_final_usage_are_complete() {
     assert_eq!(usage["prompt_tokens"], 18);
     assert_eq!(usage["completion_tokens"], 17);
     assert!(text.ends_with("data: [DONE]\n\n"));
+}
+
+#[tokio::test]
+async fn automatic_observation_records_upstream_refusals_across_http_routes() {
+    use crate::admin::{ClientKeyManager, observations::ObservationConfig};
+    use super::router::create_router_with_state;
+
+    let refused = fixture(Mode::RefusedBare).await;
+    let normal = fixture(Mode::Reply(&["Example text: CONTENT_FILTERED"])).await;
+    let store = Arc::new(TraceStore::open_in_memory().unwrap());
+    store.set_enabled(false);
+    assert!(!store.observation_config().auto_log_refusals);
+    let keys = Arc::new(ClientKeyManager::new());
+    let entry = keys.create("fixture client".into(), None, None);
+    let app = |fixture: &Fixture| {
+        create_router_with_state(
+            fixture.state.clone()
+                .with_usage(Some(keys.clone()), None, None)
+                .with_trace_store(Some(store.clone())),
+        )
+    };
+    async fn serve(router: Router) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (address, task)
+    }
+    let (refused_address, refused_server) = serve(app(&refused)).await;
+    let (normal_address, normal_server) = serve(app(&normal)).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let request = |address: SocketAddr, path: &str, streaming: bool| {
+        let payload = json!({
+            "model": "gpt-5.6-sol", "stream": streaming, "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hello from fixture"}],
+            "input": "hello from fixture",
+        });
+        client.post(format!("http://{address}{path}"))
+            .header("x-api-key", &entry.key)
+            .json(&payload)
+            .send()
+    };
+    let response = request(refused_address, "/v1/messages", false).await.unwrap();
+    let status = response.status();
+    let body = response.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["stop_reason"], "refusal", "{body}");
+    assert_eq!(store.list_observations(None, false, 10, 0).unwrap().1, 0);
+
+    store.set_observation_config(ObservationConfig {
+        auto_log_refusals: true,
+        ..ObservationConfig::default()
+    }).unwrap();
+    for (path, streaming) in [
+        ("/v1/messages", false),
+        ("/cc/v1/messages", true),
+        ("/v1/chat/completions", true),
+        ("/v1/responses", false),
+    ] {
+        let response = request(refused_address, path, streaming).await.unwrap();
+        let status = response.status();
+        let trace_id = response.headers().get("x-request-id")
+            .map(|value| value.to_str().unwrap().to_owned());
+        let body = response.text().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        let trace_id = trace_id.unwrap();
+        let recorded = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let (records, _) = store.list_observations(Some(entry.id), true, 10, 0).unwrap();
+                if let Some(record) = records.iter().find(|record| {
+                    record.refusal.as_ref().is_some_and(|refusal| refusal.trace_id == trace_id)
+                }) {
+                    break store.observation_detail(&record.id).unwrap().unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(recorded.summary.path, path);
+        assert_eq!(recorded.summary.model.as_deref(), Some("gpt-5.6-sol"));
+        assert_eq!(recorded.summary.status_code, Some(200));
+        let refusal = recorded.summary.refusal.unwrap();
+        assert_eq!(refusal.detail, "CONTENT_FILTERED");
+        assert_eq!(refusal.endpoint.as_deref(), Some("fixture"));
+        assert_eq!(refusal.credential_id, Some(1));
+        assert_eq!(refusal.upstream_status, Some(200));
+        assert!(recorded.request_body.contains("hello from fixture"));
+        assert!(!recorded.request_body.contains(&entry.key));
+        assert_eq!(recorded.response_body, body);
+    }
+    assert_eq!(store.list_observations(None, false, 10, 0).unwrap().1, 4);
+
+    let response = request(normal_address, "/v1/messages", false).await.unwrap();
+    assert_eq!(response.json::<serde_json::Value>().await.unwrap()["stop_reason"], "end_turn");
+    assert_eq!(store.list_observations(None, false, 10, 0).unwrap().1, 4);
+    refused_server.abort();
+    normal_server.abort();
+}
+
+#[tokio::test]
+async fn upstream_refusal_cools_selected_credential_for_new_requests() {
+    for (endpoint, streaming) in [("messages", false), ("cc", true)] {
+        let mut config = Config::default();
+        config.refusal_cooldown_secs = 60;
+        let fixture = fixture_with_config(Mode::RefusedBare, config).await;
+        let manager = fixture.state.kiro_provider.as_ref().unwrap().token_manager();
+        let response = request(fixture.state.clone(), endpoint, streaming).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains(r#""stop_reason":"refusal""#));
+        assert!(manager.snapshot().entries[0].refusal_cooldown_remaining_secs.is_some());
+
+        let next = request(fixture.state.clone(), endpoint, streaming).await;
+        assert_eq!(next.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(next.headers().contains_key("retry-after"));
+        assert_eq!(fixture.calls.load(Ordering::Relaxed), 1);
+    }
 }
 
 #[tokio::test]

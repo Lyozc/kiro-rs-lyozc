@@ -163,7 +163,7 @@ function RateLimitHandlingGroup() {
 
   return (
     <SettingGroup
-      title="上游 429 处理"
+      title="上游限流与冷却"
       description="账号级限流按需切换凭据；可设置累计多次 429 才冷却；容量类限流由中转退避重试"
     >
       <SettingSwitch
@@ -255,6 +255,21 @@ function RateLimitHandlingGroup() {
         pending={retrySaver.isSaving('enabled')}
         saved={retrySaver.isSaved('enabled')}
         disabled={retryLoading}
+      />
+      <SettingNumber
+        label="上游拒答冷却时长"
+        hint="收到 CONTENT_FILTERED 后，后续请求暂时跳过该凭据。设为 0 可关闭并清除拒答冷却。"
+        value={throttle?.refusalCooldownSecs ?? 0}
+        onCommit={(seconds) =>
+          throttleSaver.save('refusalCooldown', { refusalCooldownSecs: seconds })
+        }
+        min={0}
+        max={86400}
+        unit="秒"
+        presets={[0, 60, 300, 900]}
+        pending={throttleSaver.isSaving('refusalCooldown')}
+        saved={throttleSaver.isSaved('refusalCooldown')}
+        disabled={throttleLoading}
       />
     </SettingGroup>
   )

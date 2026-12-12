@@ -1001,6 +1001,7 @@ impl AdminService {
                     refresh_failure_count: entry.refresh_failure_count,
                     disabled_reason: entry.disabled_reason,
                     throttled_remaining_secs: entry.throttled_remaining_secs,
+                    refusal_cooldown_remaining_secs: entry.refusal_cooldown_remaining_secs,
                     endpoint: entry.endpoint.clone().unwrap_or_else(|| default_endpoint.clone()),
                     endpoint_override: entry.endpoint,
                     groups: entry.groups,
@@ -3538,6 +3539,7 @@ impl AdminService {
         AccountThrottleConfigResponse {
             failover: self.token_manager.get_account_throttle_failover(),
             cooldown_secs: self.token_manager.get_account_throttle_cooldown_secs(),
+            refusal_cooldown_secs: self.token_manager.get_refusal_cooldown_secs(),
             min_hits: self.token_manager.get_account_throttle_min_hits(),
             retry_delay_ms: self.token_manager.get_account_throttle_retry_delay_ms(),
             hit_window_secs: self.token_manager.get_account_throttle_hit_window_secs(),
@@ -3551,6 +3553,7 @@ impl AdminService {
     ) -> Result<AccountThrottleConfigResponse, AdminServiceError> {
         if req.failover.is_none()
             && req.cooldown_secs.is_none()
+            && req.refusal_cooldown_secs.is_none()
             && req.min_hits.is_none()
             && req.retry_delay_ms.is_none()
             && req.hit_window_secs.is_none()
@@ -3564,6 +3567,7 @@ impl AdminService {
             .set_account_throttle_config(
                 req.failover,
                 req.cooldown_secs,
+                req.refusal_cooldown_secs,
                 req.min_hits,
                 req.retry_delay_ms,
                 req.hit_window_secs,

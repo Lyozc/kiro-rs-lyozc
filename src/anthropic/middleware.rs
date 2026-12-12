@@ -30,6 +30,7 @@ pub struct KeyContext {
     pub key_source: TraceKeySource,
     /// 客户端 IP（转发头优先，回落到 TCP 对端），仅用于请求日志
     pub client_ip: Option<String>,
+    pub(crate) refusal_capture: Option<super::observation::RefusalCapture>,
 }
 
 /// 应用共享状态
@@ -213,7 +214,7 @@ impl AppState {
 /// [`KeyContext`]，供 handler 记录用量时使用。
 pub async fn auth_middleware(
     State(state): State<AppState>,
-    mut request: Request<Body>,
+    request: Request<Body>,
     next: Next,
 ) -> Response {
     let presented = match auth::extract_api_key(&request) {
@@ -229,15 +230,16 @@ pub async fn auth_middleware(
             KeyAuth::Ok(id) => {
                 let group = mgr.group_of(id);
                 let client_ip = auth::extract_client_ip(&request);
-                request.extensions_mut().insert(KeyContext {
+                let key = KeyContext {
                     key_id: id,
                     group,
                     key_source: TraceKeySource::ClientKey,
                     client_ip,
-                });
+                    refusal_capture: None,
+                };
                 return super::observation::observe_request(
                     state.trace_store.clone(),
-                    id,
+                    key,
                     request,
                     next,
                 )

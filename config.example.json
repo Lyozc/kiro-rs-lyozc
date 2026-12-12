@@ -18,6 +18,7 @@
   "balanceRefreshIntervalSecs": 300,
   "modelCacheTtlSecs": 3600,
   "modelApi429RetryEnabled": true,
+  "refusalCooldownSecs": 0,
   "cacheMeteringCapacity": 262144,
   "cacheMeteringPersistEnabled": false,
   "cacheMeteringFlushIntervalSecs": 300,

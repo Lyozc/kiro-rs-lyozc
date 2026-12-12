@@ -821,10 +821,7 @@ impl TraceStore {
             }
         };
         let res = (|| -> rusqlite::Result<usize> {
-            tx.execute(
-                "DELETE FROM request_observations WHERE ts_epoch < ?1",
-                [Utc::now().timestamp() - 86400],
-            )?;
+            super::observations::cleanup_expired_observations(&tx, Utc::now().timestamp())?;
             tx.execute(
                 "DELETE FROM trace_attempts WHERE trace_id IN \
                  (SELECT trace_id FROM traces WHERE ts_epoch < ?1)",

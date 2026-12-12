@@ -361,16 +361,18 @@ fn empty_tool_result_disposition(
 
 /// Buffer-decode one round of the upstream streaming response
 async fn decode_round(
-    response: reqwest::Response,
-    cost_meter: Option<crate::admin::costs::CallMeter>,
+    provider: &KiroProvider,
+    call: crate::kiro::provider::KiroCallResult,
     model: &str,
     tool_name_map: &std::collections::HashMap<String, String>,
     tracer: &RequestTracer,
     mut emitter: Option<&mut WebSearchSseEmitter>,
     credit_guard: &mut crate::kiro::credit_usage::CreditUsageGuard,
 ) -> RoundOutcome {
-    let mut body_stream = response.bytes_stream();
-    let mut decoder = EventStreamDecoder::new().with_cost_meter(cost_meter);
+    let credential_id = call.credential_id;
+    let _in_flight = call._in_flight;
+    let mut body_stream = call.response.bytes_stream();
+    let mut decoder = EventStreamDecoder::new().with_cost_meter(call.cost_meter);
 
     let mut text = String::new();
     let mut thinking = String::new();
@@ -451,6 +453,9 @@ async fn decode_round(
                         provider_token_usage = Some(usage.sanitized());
                     }
                     if let Some(info) = metadata.content_filter_refusal_info() {
+                        if refusal_info.is_none() {
+                            tracer.record_upstream_refusal(provider, credential_id, &info);
+                        }
                         tracing::warn!(
                             "上游内容过滤拒答: {}",
                             crate::kiro::model::events::MetadataEvent::format_refusal_detail(&info)
@@ -683,11 +688,9 @@ async fn run_round(
     tracer.mark_upstream_headers_received();
     let credential_id = call_result.credential_id;
     let mut credit_guard = hook.credit_guard(credential_id);
-    // 在途守卫需覆盖本轮响应体的完整读取；绑定到局部变量避免提前释放。
-    let _in_flight = call_result._in_flight;
     let mut outcome = decode_round(
-        call_result.response,
-        call_result.cost_meter,
+        provider,
+        call_result,
         &payload.model,
         &conversion.tool_name_map,
         tracer,

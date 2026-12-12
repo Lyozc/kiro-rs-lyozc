@@ -133,8 +133,9 @@ export interface CredentialStatusItem {
   proxyName?: string
   refreshFailureCount: number
   disabledReason?: string
-  /** 账号级限流冷却剩余秒数（>0 表示冷却中） */
+  /** 限流或拒答冷却的剩余秒数 */
   throttledRemainingSecs?: number
+  refusalCooldownRemainingSecs?: number
   endpoint: string
   /** 显式端点；null 表示跟随全局，endpoint 则是当前实际生效值 */
   endpointOverride?: string | null

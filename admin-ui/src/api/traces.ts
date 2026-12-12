@@ -69,6 +69,16 @@ export async function getUsageSourceStats(windowSecs = 86400): Promise<UsageSour
 export interface ObservationConfig {
   enabled: boolean
   keyId: number | null
+  autoLogRefusals: boolean
+}
+
+export interface ObservedRefusal {
+  traceId: string
+  model: string
+  detail: string
+  credentialId: number | null
+  endpoint: string | null
+  upstreamStatus: number | null
 }
 
 export interface ObservationSummary {
@@ -86,6 +96,7 @@ export interface ObservationSummary {
   requestTruncated: boolean
   responseBytes: number
   responseTruncated: boolean
+  refusal?: ObservedRefusal
 }
 
 export interface ObservationDetail extends ObservationSummary {
@@ -101,9 +112,9 @@ export async function setObservationConfig(config: ObservationConfig): Promise<O
   return (await api.put<ObservationConfig>('/config/request-observation', config)).data
 }
 
-export async function getObservations(keyId: number | undefined, offset: number) {
+export async function getObservations(keyId: number | undefined, offset: number, onlyRefusal: boolean) {
   return (await api.get<{ records: ObservationSummary[]; total: number }>('/observations', {
-    params: { keyId, limit: 25, offset },
+    params: { keyId, limit: 25, offset, onlyRefusal },
   })).data
 }
 

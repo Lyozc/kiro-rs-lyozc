@@ -191,7 +191,7 @@ export function useForceRefreshToken() {
   })
 }
 
-// 解除账号级限流冷却
+// 解除凭据冷却
 export function useClearThrottle() {
   const queryClient = useQueryClient()
   return useMutation({

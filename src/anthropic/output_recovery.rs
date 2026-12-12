@@ -464,6 +464,7 @@ mod tests {
             group: None,
             key_source: TraceKeySource::MasterApiKey,
             client_ip: None,
+            refusal_capture: None,
         };
         let capture = Arc::new(UsageCapture::default());
         capture.record(UsageRecord {

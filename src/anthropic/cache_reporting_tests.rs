@@ -63,6 +63,7 @@ async fn reporting_policy_preserves_total_output_credits_and_records_for_all_rou
                         group: None,
                         key_source: TraceKeySource::ClientKey,
                         client_ip: None,
+                        refusal_capture: None,
                     },
                 )
                 .await,
@@ -179,6 +180,7 @@ async fn reporting_policy_search_and_recovery_reserve_input_once_for_client_requ
                     group: None,
                     key_source: TraceKeySource::ClientKey,
                     client_ip: None,
+                    refusal_capture: None,
                 }),
                 Json(serde_json::from_value(payload).unwrap()),
             )
@@ -329,6 +331,7 @@ async fn reporting_policy_preserves_real_credits_and_disabled_metering_keeps_nat
                         group: None,
                         key_source: TraceKeySource::ClientKey,
                         client_ip: None,
+                        refusal_capture: None,
                     },
                 )
                 .await,
@@ -383,6 +386,7 @@ async fn reporting_policy_global_switch_restores_native_usage_and_request_snapsh
                     group: None,
                     key_source: TraceKeySource::ClientKey,
                     client_ip: None,
+                    refusal_capture: None,
                 },
             )
             .await,
@@ -425,6 +429,7 @@ async fn no_cache_key_reports_all_provider_input_with_zero_cache_across_routes()
                         group: None,
                         key_source: TraceKeySource::ClientKey,
                         client_ip: None,
+                        refusal_capture: None,
                     },
                 )
                 .await,

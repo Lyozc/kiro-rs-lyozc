@@ -1125,6 +1125,8 @@ struct CredentialEntry {
     /// `Some(t)` 且 `t > now()` 时视为不可用；`t <= now()` 时自动恢复。
     /// 不持久化，进程重启后清空。
     throttled_until: Option<Instant>,
+    /// 上游拒答后的冷却。其它并发请求成功时不会清除，重启时清空。
+    refusal_cooldown_until: Option<Instant>,
     /// 当前滑动窗口内累计的账号级 429 次数（未达 min_hits 时不冷却）。
     /// 成功、窗口过期或实际冷却后清零；不持久化。
     account_throttle_hits: u32,
@@ -1150,6 +1152,14 @@ struct CredentialEntry {
 }
 
 impl CredentialEntry {
+    fn cooldown_until(&self) -> Option<Instant> {
+        self.throttled_until.max(self.refusal_cooldown_until)
+    }
+
+    fn is_cooling(&self, now: Instant) -> bool {
+        self.cooldown_until().is_some_and(|until| until > now)
+    }
+
     /// 清空失败计数与禁用/冷却状态，让凭据重新参与调度
     fn reset_health(&mut self) {
         self.failure_count = 0;
@@ -1159,12 +1169,19 @@ impl CredentialEntry {
         self.disabled_reason = None;
         self.quota_exceeded_at = None;
         self.throttled_until = None;
+        self.refusal_cooldown_until = None;
         self.account_throttle_hits = 0;
         self.account_throttle_window_start = None;
         self.rpm_window.clear();
         self.clear_self_heal_streak();
         self.current_weight = 0;
     }
+}
+
+fn remaining_cooldown_secs(until: Option<Instant>, now: Instant) -> Option<u64> {
+    let remaining = until?.checked_duration_since(now)?;
+    let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
+    (seconds > 0).then_some(seconds)
 }
 
 /// 判断 `entries` 中除 `skip_idx` 外是否已存在相同的 refreshToken
@@ -1357,9 +1374,11 @@ pub struct CredentialEntrySnapshot {
     /// 最近一次进入 QuotaExceeded 的时间（RFC3339）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quota_exceeded_at: Option<String>,
-    /// 临时冷却剩余秒数（账号级 429 风控）；冷却中且 `> 0` 才返回
+    /// 临时冷却剩余秒数（账号级限流或上游拒答）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub throttled_remaining_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refusal_cooldown_remaining_secs: Option<u64>,
     /// 端点名称（未显式配置时返回 None，由 Admin 层回退到默认值）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
@@ -1483,6 +1502,7 @@ pub struct MultiTokenManager {
     account_throttle_failover: AtomicBool,
     /// 账号级 429 限流冷却时长（秒，运行时可修改）
     account_throttle_cooldown_secs: AtomicU64,
+    refusal_cooldown_secs: AtomicU64,
     /// 窗口内累计多少次账号级 429 才冷却（运行时可修改）
     account_throttle_min_hits: AtomicU32,
     /// 未达阈值时重试前的退避毫秒数（运行时可修改）
@@ -1756,6 +1776,7 @@ impl MultiTokenManager {
                     total_credits: 0.0,
                     last_used_at: None,
                     throttled_until: None,
+                    refusal_cooldown_until: None,
                     account_throttle_hits: 0,
                     account_throttle_window_start: None,
                     rpm_window: VecDeque::new(),
@@ -1822,6 +1843,7 @@ impl MultiTokenManager {
         );
         let throttle_failover = config.account_throttle_failover;
         let throttle_cooldown_secs = config.account_throttle_cooldown_secs;
+        let refusal_cooldown_secs = config.refusal_cooldown_secs.min(86_400);
         let throttle_min_hits = config.account_throttle_min_hits;
         let throttle_retry_delay_ms = config.account_throttle_retry_delay_ms;
         let throttle_hit_window_secs = config.account_throttle_hit_window_secs;
@@ -1865,6 +1887,7 @@ impl MultiTokenManager {
             session_affinity,
             account_throttle_failover: AtomicBool::new(throttle_failover),
             account_throttle_cooldown_secs: AtomicU64::new(throttle_cooldown_secs),
+            refusal_cooldown_secs: AtomicU64::new(refusal_cooldown_secs),
             account_throttle_min_hits: AtomicU32::new(throttle_min_hits),
             account_throttle_retry_delay_ms: AtomicU64::new(throttle_retry_delay_ms),
             account_throttle_hit_window_secs: AtomicU64::new(throttle_hit_window_secs),
@@ -2167,10 +2190,7 @@ impl MultiTokenManager {
             .iter()
             .filter(|entry| {
                 !entry.disabled
-                    && !entry
-                        .throttled_until
-                        .map(|until| until > now)
-                        .unwrap_or(false)
+                    && !entry.is_cooling(now)
                     && group_matches(&entry.credentials.groups, group)
             })
             .map(|entry| entry.id)
@@ -2273,7 +2293,7 @@ impl MultiTokenManager {
         self.entries
             .lock()
             .iter()
-            .filter(|e| !e.disabled && !e.throttled_until.map(|t| t > now).unwrap_or(false))
+            .filter(|e| !e.disabled && !e.is_cooling(now))
             .count()
     }
 
@@ -2285,10 +2305,7 @@ impl MultiTokenManager {
         now: Instant,
     ) -> bool {
         !entry.disabled
-            && !entry
-                .throttled_until
-                .map(|until| until > now)
-                .unwrap_or(false)
+            && !entry.is_cooling(now)
             && !self.rpm_exceeded(entry, now)
             && group_matches(&entry.credentials.groups, group)
             && self.cached_model_support(entry.id, model) != CachedModelSupport::Unsupported
@@ -2344,7 +2361,7 @@ impl MultiTokenManager {
                 .filter(|&&ts| now.duration_since(ts) < window)
                 .count();
             let mut remaining = entry
-                .throttled_until
+                .cooldown_until()
                 .map(|until| until.saturating_duration_since(now))
                 .unwrap_or_default();
             if limit > 0 && fresh_count >= limit {
@@ -2755,8 +2772,7 @@ impl MultiTokenManager {
                         .filter(|entry| !entry.disabled
                             && group_matches(&entry.credentials.groups, group)
                             && self.cached_model_support(entry.id, model) != CachedModelSupport::Unsupported)
-                        .filter_map(|entry| entry.throttled_until.and_then(|until| until.checked_duration_since(now)))
-                        .map(|duration| duration.as_secs().saturating_add(u64::from(duration.subsec_nanos() > 0)))
+                        .filter_map(|entry| remaining_cooldown_secs(entry.cooldown_until(), now))
                         .min()
                     {
                         return Err(UpstreamRateLimitError::new(Some(retry_after.to_string())).into());
@@ -3953,7 +3969,7 @@ impl MultiTokenManager {
         let now = Instant::now();
         let available = entries
             .iter()
-            .filter(|e| !e.disabled && !e.throttled_until.map(|t| t > now).unwrap_or(false))
+            .filter(|e| !e.disabled && !e.is_cooling(now))
             .count();
 
         ManagerSnapshot {
@@ -4023,11 +4039,8 @@ impl MultiTokenManager {
                     } else {
                         None
                     },
-                    throttled_remaining_secs: e
-                        .throttled_until
-                        .and_then(|t| t.checked_duration_since(now))
-                        .map(|d| d.as_secs())
-                        .filter(|s| *s > 0),
+                    throttled_remaining_secs: remaining_cooldown_secs(e.cooldown_until(), now),
+                    refusal_cooldown_remaining_secs: remaining_cooldown_secs(e.refusal_cooldown_until, now),
                     endpoint: e.credentials.endpoint.clone(),
                     groups: e.credentials.groups.clone(),
                     source_channel: e.credentials.source_channel.clone(),
@@ -4058,6 +4071,7 @@ impl MultiTokenManager {
                 entry.refresh_failure_count = 0;
                 entry.disabled_reason = None;
                 entry.throttled_until = None;
+                entry.refusal_cooldown_until = None;
                 entry.clear_self_heal_streak();
             } else {
                 entry.disabled_reason = Some(DisabledReason::Manual);
@@ -4148,14 +4162,28 @@ impl MultiTokenManager {
                 .iter()
                 .filter(|e| {
                     !e.disabled
-                        && !e
-                            .throttled_until
-                            .map(|t| t > throttled_now)
-                            .unwrap_or(false)
+                        && !e.is_cooling(throttled_now)
                         && group_matches(&e.credentials.groups, group)
                         && self.cached_model_support(e.id, model) != CachedModelSupport::Unsupported
                 })
                 .count()
+        }
+    }
+
+    /// 仅暂停触发拒答的凭据，后续请求在冷却期间跳过它。
+    pub(crate) fn report_content_refusal(&self, id: u64) {
+        if self.get_refusal_cooldown_secs() == 0 {
+            return;
+        }
+        let mut entries = self.entries.lock();
+        let seconds = self.get_refusal_cooldown_secs();
+        if seconds == 0 {
+            return;
+        }
+        if let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) {
+            let until = Instant::now() + StdDuration::from_secs(seconds);
+            entry.refusal_cooldown_until = entry.refusal_cooldown_until.max(Some(until));
+            tracing::info!(credential_id = id, cooldown_secs = seconds, "凭据进入上游拒答冷却");
         }
     }
 
@@ -4169,9 +4197,10 @@ impl MultiTokenManager {
             .find(|e| e.id == id)
             .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?;
         entry.throttled_until = None;
+        entry.refusal_cooldown_until = None;
         entry.account_throttle_hits = 0;
         entry.account_throttle_window_start = None;
-        tracing::info!("凭据 #{} 限流冷却已被手动解除", id);
+        tracing::info!("凭据 #{} 冷却已被手动解除", id);
         Ok(())
     }
 
@@ -4221,6 +4250,7 @@ impl MultiTokenManager {
             entry.failure_count = 0;
             entry.refresh_failure_count = 0;
             entry.throttled_until = None;
+            entry.refusal_cooldown_until = None;
             entry.clear_self_heal_streak();
             true
         };
@@ -4943,6 +4973,7 @@ impl MultiTokenManager {
                 total_credits: 0.0,
                 last_used_at: None,
                 throttled_until: None,
+                refusal_cooldown_until: None,
                 account_throttle_hits: 0,
                 account_throttle_window_start: None,
                 rpm_window: VecDeque::new(),
@@ -5644,6 +5675,10 @@ impl MultiTokenManager {
         self.account_throttle_cooldown_secs.load(Ordering::Relaxed)
     }
 
+    pub fn get_refusal_cooldown_secs(&self) -> u64 {
+        self.refusal_cooldown_secs.load(Ordering::Relaxed)
+    }
+
     /// 获取"窗口内累计多少次账号级 429 才冷却"（Admin API）
     pub fn get_account_throttle_min_hits(&self) -> u32 {
         self.account_throttle_min_hits.load(Ordering::Relaxed)
@@ -5667,6 +5702,7 @@ impl MultiTokenManager {
         &self,
         failover: Option<bool>,
         cooldown_secs: Option<u64>,
+        refusal_cooldown_secs: Option<u64>,
         min_hits: Option<u32>,
         retry_delay_ms: Option<u64>,
         hit_window_secs: Option<u64>,
@@ -5676,6 +5712,9 @@ impl MultiTokenManager {
             if !(1..=86_400).contains(&secs) {
                 anyhow::bail!("冷却时长必须在 1..=86400 秒内: {}", secs);
             }
+        }
+        if refusal_cooldown_secs.is_some_and(|seconds| seconds > 86_400) {
+            anyhow::bail!("拒答冷却时长必须在 0..=86400 秒内");
         }
         if let Some(hits) = min_hits {
             if !(1..=100).contains(&hits) {
@@ -5697,17 +5736,20 @@ impl MultiTokenManager {
 
         let prev_failover = self.get_account_throttle_failover();
         let prev_cooldown = self.get_account_throttle_cooldown_secs();
+        let prev_refusal_cooldown = self.get_refusal_cooldown_secs();
         let prev_min_hits = self.get_account_throttle_min_hits();
         let prev_retry_delay = self.get_account_throttle_retry_delay_ms();
         let prev_hit_window = self.get_account_throttle_hit_window_secs();
         let new_failover = failover.unwrap_or(prev_failover);
         let new_cooldown = cooldown_secs.unwrap_or(prev_cooldown);
+        let new_refusal_cooldown = refusal_cooldown_secs.unwrap_or(prev_refusal_cooldown);
         let new_min_hits = min_hits.unwrap_or(prev_min_hits);
         let new_retry_delay = retry_delay_ms.unwrap_or(prev_retry_delay);
         let new_hit_window = hit_window_secs.unwrap_or(prev_hit_window);
 
         if new_failover == prev_failover
             && new_cooldown == prev_cooldown
+            && new_refusal_cooldown == prev_refusal_cooldown
             && new_min_hits == prev_min_hits
             && new_retry_delay == prev_retry_delay
             && new_hit_window == prev_hit_window
@@ -5729,6 +5771,7 @@ impl MultiTokenManager {
         if let Err(err) = self.persist_account_throttle_config(
             new_failover,
             new_cooldown,
+            new_refusal_cooldown,
             new_min_hits,
             new_retry_delay,
             new_hit_window,
@@ -5747,10 +5790,21 @@ impl MultiTokenManager {
             return Err(err);
         }
 
+        if new_refusal_cooldown != prev_refusal_cooldown {
+            let mut entries = self.entries.lock();
+            self.refusal_cooldown_secs
+                .store(new_refusal_cooldown, Ordering::Relaxed);
+            if new_refusal_cooldown == 0 {
+                for entry in entries.iter_mut() {
+                    entry.refusal_cooldown_until = None;
+                }
+            }
+        }
         tracing::info!(
-            "账号级 429 限流配置已更新: failover={}, cooldown_secs={}, min_hits={}, retry_delay_ms={}, hit_window_secs={}",
+            "账号冷却和限流配置已更新: failover={}, cooldown_secs={}, refusal_cooldown_secs={}, min_hits={}, retry_delay_ms={}, hit_window_secs={}",
             new_failover,
             new_cooldown,
+            new_refusal_cooldown,
             new_min_hits,
             new_retry_delay,
             new_hit_window
@@ -5763,6 +5817,7 @@ impl MultiTokenManager {
         &self,
         failover: bool,
         cooldown_secs: u64,
+        refusal_cooldown_secs: u64,
         min_hits: u32,
         retry_delay_ms: u64,
         hit_window_secs: u64,
@@ -5770,6 +5825,7 @@ impl MultiTokenManager {
         self.update_config_file(move |config| {
             config.account_throttle_failover = failover;
             config.account_throttle_cooldown_secs = cooldown_secs;
+            config.refusal_cooldown_secs = refusal_cooldown_secs;
             config.account_throttle_min_hits = min_hits;
             config.account_throttle_retry_delay_ms = retry_delay_ms;
             config.account_throttle_hit_window_secs = hit_window_secs;
@@ -6251,6 +6307,85 @@ mod tests {
         assert_eq!(manager.record_account_throttle_hit(1, window, 3), (3, true));
         // 达到阈值后计数清零，冷却结束重新开始
         assert_eq!(manager.record_account_throttle_hit(1, window, 3), (1, false));
+    }
+
+    #[test]
+    fn refusal_cooldown_is_account_scoped_and_survives_unrelated_success() {
+        let mut config = Config::default();
+        config.refusal_cooldown_secs = 60;
+        let manager = MultiTokenManager::new(
+            config,
+            vec![grouped_cred("refusal-a", &[]), grouped_cred("refusal-b", &[])],
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(manager.available_count(), 2);
+        manager.report_content_refusal(1);
+        assert_eq!(manager.available_count(), 1);
+        assert_eq!(manager.select_next_credential(None, None).unwrap().0, 2);
+        let snapshot = manager.snapshot();
+        assert!(
+            snapshot.entries[0]
+                .refusal_cooldown_remaining_secs
+                .is_some_and(|seconds| (1..=60).contains(&seconds))
+        );
+        assert_eq!(snapshot.entries[0].total_failure_count, 0);
+
+        // A concurrent request that was already in flight cannot clear this cooldown.
+        manager.report_success_for_request(1, None);
+        assert_eq!(manager.available_count(), 1);
+
+        manager.clear_throttle(1).unwrap();
+        assert_eq!(manager.available_count(), 2);
+
+        manager.report_content_refusal(1);
+        manager.entries.lock()[0].refusal_cooldown_until = Some(Instant::now());
+        assert_eq!(manager.available_count(), 2);
+
+        manager.report_content_refusal(1);
+        manager
+            .set_account_throttle_config(None, None, Some(0), None, None, None)
+            .unwrap();
+        assert_eq!(manager.get_refusal_cooldown_secs(), 0);
+        assert_eq!(manager.available_count(), 2);
+    }
+
+    #[test]
+    fn refusal_cooldown_configuration_persists_and_validates() {
+        let path = std::env::temp_dir().join(format!(
+            "refusal-cooldown-config-{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&path, "{}").unwrap();
+        let config = Config::load(&path).unwrap();
+        let manager = MultiTokenManager::new(
+            config,
+            vec![grouped_cred("refusal-config-token", &[])],
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(manager.get_refusal_cooldown_secs(), 0);
+
+        manager
+            .set_account_throttle_config(None, None, Some(600), None, None, None)
+            .unwrap();
+        assert_eq!(manager.get_refusal_cooldown_secs(), 600);
+        assert_eq!(Config::load(&path).unwrap().refusal_cooldown_secs, 600);
+        assert!(
+            manager
+                .set_account_throttle_config(None, None, Some(86_401), None, None, None)
+                .is_err()
+        );
+        manager
+            .set_account_throttle_config(None, None, Some(0), None, None, None)
+            .unwrap();
+        assert_eq!(Config::load(&path).unwrap().refusal_cooldown_secs, 0);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

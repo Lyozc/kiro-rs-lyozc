@@ -191,9 +191,11 @@ pub struct CredentialStatusItem {
     /// 禁用原因
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disabled_reason: Option<String>,
-    /// 账号级限流冷却剩余秒数；冷却中且 `> 0` 时返回
+    /// 限流或拒答冷却的剩余秒数
     #[serde(skip_serializing_if = "Option::is_none")]
     pub throttled_remaining_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refusal_cooldown_remaining_secs: Option<u64>,
     /// 端点名称（决定该凭据走哪套 Kiro API，已回退到默认端点）
     pub endpoint: String,
     /// 凭据显式指定的端点；null 表示跟随全局，区别于上面的有效端点。
@@ -702,6 +704,8 @@ pub struct AccountThrottleConfigResponse {
     pub failover: bool,
     /// 冷却时长（秒）
     pub cooldown_secs: u64,
+    /// 上游内容过滤拒答冷却时长（秒）
+    pub refusal_cooldown_secs: u64,
     /// 窗口内累计多少次账号级 429 才冷却
     pub min_hits: u32,
     /// 未达阈值时重试前的退避毫秒数
@@ -720,6 +724,9 @@ pub struct SetAccountThrottleConfigRequest {
     /// 冷却时长（秒）；缺省表示不修改，1..=86400
     #[serde(default)]
     pub cooldown_secs: Option<u64>,
+    /// 上游内容过滤拒答冷却时长（秒）；0 关闭
+    #[serde(default)]
+    pub refusal_cooldown_secs: Option<u64>,
     /// 窗口内累计多少次 429 才冷却；缺省表示不修改，1..=100
     #[serde(default)]
     pub min_hits: Option<u32>,

@@ -2,6 +2,10 @@
 
 管理后台现已内置内容观察，不需要再部署 mitmproxy。
 
+在「请求日志 → 内容观察」开启「自动记录拒答」，即可采集所有客户端 Key 遇到的上游内容过滤事件。用「仅看拒答」筛选记录，展开可查看请求、客户端收到的响应、上游拒答说明、追踪 ID、凭证编号和实际端点。若上游只返回通用状态，拒答说明显示为 CONTENT_FILTERED。
+
+如需观察专用 Key 的全部响应，可按以下步骤操作。
+
 1. 在「客户端 Key」创建一把用于检测的专用 Key。
 2. 打开「请求日志 → 内容观察」，选择该 Key，打开「观察中」开关。
 3. 在 CCTest 或其他客户端中使用同一把 Key 请求本服务。
@@ -20,11 +24,11 @@
 
 ## 保存范围
 
-默认关闭，只捕获已经鉴权且命中所选专用客户端 Key 的 API 请求。系统默认 Key 不在开启选择范围。记录不包含 Authorization、x-api-key、Cookie 等请求头，也不保存 URL 查询参数。
+两个开关默认关闭。自动记录拒答覆盖已鉴权的 Messages、Chat Completions 和 Responses 请求，收到上游内容过滤事件后保存。指定 Key 观察则保存所选客户端 Key 的所有请求。采集范围为请求和响应正文，鉴权头和 URL 查询参数不在采集范围内。
 
 原始提示词、图片和文档内容属于请求正文，会随此次主动开启的观察保存。每侧正文最多保存 256 KiB，超限明确显示「仅保存前缀」；转发的真实内容不会因保存上限被截断。超过 8 MiB 的请求不执行特征解析，只保留正文前缀和长度信息。
 
-记录保存于 `traces.db` 的独立观察表，保留 24 小时、最多 500 条。列表只读取摘要，展开时才读取正文。观察开关与选中 Key 也保存在该数据库，重启后保留设置；重启前未完成的记录显示中断。该设置独立于普通链路追踪开关。
+记录保存在 `traces.db` 的观察表中。上游拒答记录永久保留，条数不限。普通观察记录保留 24 小时，最多 500 条。列表只读取摘要，展开时才读取正文。观察开关与选中 Key 也保存在该数据库。重启前未完成的记录显示中断。内容观察独立于链路追踪开关。
 
 ## 管理 API
 
@@ -33,14 +37,14 @@
 ```text
 GET /api/admin/config/request-observation
 PUT /api/admin/config/request-observation
-GET /api/admin/observations?keyId=1&limit=25&offset=0
+GET /api/admin/observations?keyId=1&onlyRefusal=true&limit=25&offset=0
 GET /api/admin/observations/{id}
 ```
 
 配置请求体示例：
 
 ```json
-{ "enabled": true, "keyId": 1 }
+{ "enabled": false, "keyId": null, "autoLogRefusals": true }
 ```
 
 更改配置不会改写模型请求、响应、签名或 Token 用量。要核对 CCTest 某项测试的准确内容，应依据你实际发起检测的时间和专用 Key，读取这轮真实收到的请求。

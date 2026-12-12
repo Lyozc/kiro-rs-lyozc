@@ -175,6 +175,7 @@ pub(crate) struct RequestTracer {
     fallback_model: parking_lot::Mutex<Option<String>>,
     /// 上游内容过滤拒答的原始说明（如 `CYBER: ...` / `CONTENT_FILTERED` / `sticky_session_fallback`）
     refusal_detail: parking_lot::Mutex<Option<String>>,
+    refusal_capture: Option<super::observation::RefusalCapture>,
     /// 是否已落库。[`finalize`](Self::finalize) 首次进入即置位，保证同一条 trace
     /// 只写一行；[`Drop`] 兜底时据此判断「本请求从未正常收尾」。
     finalized: std::sync::atomic::AtomicBool,
@@ -270,6 +271,7 @@ impl RequestTracer {
             stop_reason: parking_lot::Mutex::new(None),
             fallback_model: parking_lot::Mutex::new(None),
             refusal_detail: parking_lot::Mutex::new(None),
+            refusal_capture: options.key_ctx.refusal_capture,
             finalized: std::sync::atomic::AtomicBool::new(false),
             upstream_headers_received: std::sync::atomic::AtomicBool::new(false),
         }
@@ -320,6 +322,33 @@ impl RequestTracer {
         if slot.is_none() {
             *slot = Some(detail.into());
         }
+    }
+
+    pub(super) fn record_upstream_refusal(
+        &self,
+        provider: &crate::kiro::provider::KiroProvider,
+        credential_id: u64,
+        info: &crate::kiro::model::events::Refusal,
+    ) {
+        provider.token_manager().report_content_refusal(credential_id);
+        let Some(capture) = &self.refusal_capture else {
+            return;
+        };
+        let mut captured = capture.lock();
+        if captured.is_some() {
+            return;
+        }
+        let attempts = self.attempts.lock();
+        let last = attempts.last();
+        let detail = crate::kiro::model::events::MetadataEvent::format_refusal_detail(info);
+        *captured = Some(crate::admin::observations::ObservedRefusal {
+            trace_id: self.trace_id.clone(),
+            model: self.model.clone(),
+            detail: crate::admin::trace_db::truncate_snippet(&detail).unwrap_or_default(),
+            credential_id: last.map(|attempt| attempt.credential_id),
+            endpoint: last.map(|attempt| attempt.endpoint.clone()),
+            upstream_status: last.and_then(|attempt| attempt.http_status),
+        });
     }
 
     /// 记录本次请求触发了拒答自动回退（含目标模型与原始拒答详情）。
@@ -1835,6 +1864,14 @@ fn create_sse_stream(
                                                     let bytes = settlement.interrupt(&mut ctx, events, &failure, &error, sent_bytes);
                                                     return Some((stream::iter(bytes), (body_stream, ctx, decoder, true, ping_interval, settlement, sent_bytes, attempt_bytes, provider, group, refusal_fallback)));
                                                 }
+                                                if !ctx.is_refused()
+                                                    && let Event::Metadata(metadata) = &event
+                                                    && let Some(info) = metadata.content_filter_refusal_info()
+                                                {
+                                                    settlement.tracer.record_upstream_refusal(
+                                                        &provider, settlement.credential_id, &info,
+                                                    );
+                                                }
                                                 let generated = ctx.process_kiro_event(&event);
                                                 // 结构化模式下内容被缓冲，首字时间在流末真正发出时再记
                                                 if settlement.structured.is_none() {
@@ -2675,6 +2712,9 @@ async fn execute_non_stream_request_inner(
                                     provider_token_usage = Some(usage);
                                 }
                                 if let Some(info) = metadata.content_filter_refusal_info() {
+                                    if refusal_info.is_none() {
+                                        tracer.record_upstream_refusal(&provider, credential_id, &info);
+                                    }
                                     tracing::warn!(
                                         "上游内容过滤拒答: {}",
                                         crate::kiro::model::events::MetadataEvent::format_refusal_detail(&info)
@@ -3836,6 +3876,7 @@ mod tests {
                     group: None,
                     key_source: TraceKeySource::MasterApiKey,
                     client_ip: None,
+                    refusal_capture: None,
                 },
                 model: "test-model".to_string(),
                 is_stream: true,
@@ -3885,6 +3926,7 @@ mod tests {
                     group: None,
                     key_source: TraceKeySource::MasterApiKey,
                     client_ip: None,
+                    refusal_capture: None,
                 },
                 model: "test-model".to_string(),
                 is_stream: true,
@@ -3947,6 +3989,7 @@ mod tests {
             stop_reason: parking_lot::Mutex::new(None),
             fallback_model: parking_lot::Mutex::new(None),
             refusal_detail: parking_lot::Mutex::new(None),
+            refusal_capture: None,
             finalized: std::sync::atomic::AtomicBool::new(false),
             upstream_headers_received: std::sync::atomic::AtomicBool::new(false),
         };
@@ -4026,6 +4069,7 @@ mod tests {
             stop_reason: parking_lot::Mutex::new(None),
             fallback_model: parking_lot::Mutex::new(None),
             refusal_detail: parking_lot::Mutex::new(None),
+            refusal_capture: None,
             finalized: std::sync::atomic::AtomicBool::new(false),
             upstream_headers_received: std::sync::atomic::AtomicBool::new(false),
         };
@@ -4066,6 +4110,7 @@ mod tests {
             stop_reason: parking_lot::Mutex::new(None),
             fallback_model: parking_lot::Mutex::new(None),
             refusal_detail: parking_lot::Mutex::new(None),
+            refusal_capture: None,
             finalized: std::sync::atomic::AtomicBool::new(false),
             upstream_headers_received: std::sync::atomic::AtomicBool::new(false),
         };
@@ -4128,6 +4173,7 @@ mod tests {
                 stop_reason: parking_lot::Mutex::new(None),
                 fallback_model: parking_lot::Mutex::new(None),
                 refusal_detail: parking_lot::Mutex::new(None),
+                refusal_capture: None,
                 finalized: std::sync::atomic::AtomicBool::new(false),
                 upstream_headers_received: std::sync::atomic::AtomicBool::new(false),
             };
@@ -4177,6 +4223,7 @@ mod tests {
                 stop_reason: parking_lot::Mutex::new(None),
                 fallback_model: parking_lot::Mutex::new(None),
                 refusal_detail: parking_lot::Mutex::new(None),
+                refusal_capture: None,
                 finalized: std::sync::atomic::AtomicBool::new(false),
                 upstream_headers_received: std::sync::atomic::AtomicBool::new(false),
             };
@@ -4223,6 +4270,7 @@ mod tests {
                 stop_reason: parking_lot::Mutex::new(None),
                 fallback_model: parking_lot::Mutex::new(None),
                 refusal_detail: parking_lot::Mutex::new(None),
+                refusal_capture: None,
                 finalized: std::sync::atomic::AtomicBool::new(false),
                 upstream_headers_received: std::sync::atomic::AtomicBool::new(false),
             };
@@ -4263,6 +4311,7 @@ mod tests {
                 stop_reason: parking_lot::Mutex::new(None),
                 fallback_model: parking_lot::Mutex::new(None),
                 refusal_detail: parking_lot::Mutex::new(None),
+                refusal_capture: None,
                 finalized: std::sync::atomic::AtomicBool::new(false),
                 upstream_headers_received: std::sync::atomic::AtomicBool::new(false),
             };
@@ -4299,6 +4348,7 @@ mod tests {
                 stop_reason: parking_lot::Mutex::new(None),
                 fallback_model: parking_lot::Mutex::new(None),
                 refusal_detail: parking_lot::Mutex::new(None),
+                refusal_capture: None,
                 finalized: std::sync::atomic::AtomicBool::new(false),
                 upstream_headers_received: std::sync::atomic::AtomicBool::new(true),
             };
