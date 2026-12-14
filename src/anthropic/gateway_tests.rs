@@ -3571,6 +3571,114 @@ async fn automatic_observation_records_upstream_refusals_across_http_routes() {
 }
 
 #[tokio::test]
+async fn refusal_observation_retains_large_tail_suppressed_thinking_and_raw_event() {
+    use crate::admin::{ClientKeyManager, observations::ObservationConfig};
+    use super::router::create_router_with_state;
+
+    let refused = fixture(Mode::Refused).await;
+    let store = Arc::new(TraceStore::open_in_memory().unwrap());
+    store
+        .set_observation_config(ObservationConfig {
+            auto_log_refusals: true,
+            ..ObservationConfig::default()
+        })
+        .unwrap();
+    let keys = Arc::new(ClientKeyManager::new());
+    let entry = keys.create("large refusal client".into(), None, None);
+    let app = create_router_with_state(
+        refused
+            .state
+            .clone()
+            .with_usage(Some(keys.clone()), None, None)
+            .with_trace_store(Some(store.clone())),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let payload = json!({
+        "model": "gpt-5.6-sol",
+        "stream": true,
+        "max_tokens": 64,
+        "system": "P".repeat(300 * 1024),
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "Q".repeat(4096)}},
+                    {"type": "text", "text": "EXACT_TRIGGER_PROMPT_AT_END"}
+                ]
+            }
+        ]
+    });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let response = client
+        .post(format!("http://{address}/v1/messages"))
+        .header("x-api-key", &entry.key)
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let trace_id = response
+        .headers()
+        .get("x-request-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let body = response.text().await.unwrap();
+    assert!(body.contains(r#""stop_reason":"refusal""#), "{body}");
+    // 未启用 thinking 时，客户端 SSE 不应泄露上游 reasoning 文本 "The"
+    assert!(!body.contains("thinking_delta"), "{body}");
+
+    let recorded = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let (records, _) = store.list_observations(Some(entry.id), true, 10, 0).unwrap();
+            if let Some(record) = records.iter().find(|record| {
+                record
+                    .refusal
+                    .as_ref()
+                    .is_some_and(|refusal| refusal.trace_id == trace_id)
+            }) {
+                break store.observation_detail(&record.id).unwrap().unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    assert!(recorded.summary.request_bytes > 300 * 1024);
+    assert!(!recorded.summary.request_truncated);
+    assert!(recorded.request_body.contains("EXACT_TRIGGER_PROMPT_AT_END"));
+    assert!(recorded.request_body.contains("[omitted base64: 4096 chars, sha256="));
+    assert!(
+        recorded
+            .summary
+            .labels
+            .iter()
+            .any(|label| label.name == "image")
+    );
+    let diag = recorded
+        .refusal_diagnostics
+        .expect("refusal diagnostics should be populated");
+    assert_eq!(diag.upstream_thinking.as_deref(), Some("The"));
+    assert_eq!(diag.redacted_media_count, Some(1));
+    assert!(diag.upstream_model.is_some());
+    let raw_event = diag
+        .upstream_raw_event
+        .expect("raw refusal metadata event should be captured");
+    assert_eq!(raw_event["stopReason"], json!("CONTENT_FILTERED"));
+    assert_eq!(
+        raw_event.pointer("/stopDetails/refusal/category"),
+        Some(&json!("CYBER"))
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
 async fn upstream_refusal_cools_selected_credential_for_new_requests() {
     for (endpoint, streaming) in [("messages", false), ("cc", true)] {
         let mut config = Config::default();

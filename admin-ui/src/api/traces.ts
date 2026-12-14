@@ -79,6 +79,20 @@ export interface ObservedRefusal {
   credentialId: number | null
   endpoint: string | null
   upstreamStatus: number | null
+  upstreamModel?: string | null
+  upstreamThinkingChars?: number | null
+  redactedMediaCount?: number | null
+}
+
+export interface RefusalDiagnostics {
+  upstreamModel?: string | null
+  upstreamThinking?: string | null
+  upstreamThinkingTruncated?: boolean
+  upstreamText?: string | null
+  upstreamTextTruncated?: boolean
+  upstreamRawEvent?: unknown
+  redactedMediaCount?: number | null
+  storedRequestBytes?: number | null
 }
 
 export interface ObservationSummary {
@@ -102,6 +116,7 @@ export interface ObservationSummary {
 export interface ObservationDetail extends ObservationSummary {
   requestBody: string
   responseBody: string
+  refusalDiagnostics?: RefusalDiagnostics | null
 }
 
 export async function getObservationConfig(): Promise<ObservationConfig> {
@@ -120,4 +135,8 @@ export async function getObservations(keyId: number | undefined, offset: number,
 
 export async function getObservation(id: string): Promise<ObservationDetail> {
   return (await api.get<ObservationDetail>(`/observations/${encodeURIComponent(id)}`)).data
+}
+
+export async function deleteObservation(id: string): Promise<{ deleted: boolean }> {
+  return (await api.delete<{ deleted: boolean }>(`/observations/${encodeURIComponent(id)}`)).data
 }

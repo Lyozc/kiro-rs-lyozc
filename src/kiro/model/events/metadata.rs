@@ -101,6 +101,9 @@ pub struct MetadataEvent {
     pub stop_reason: Option<String>,
     #[serde(default)]
     pub stop_details: Option<StopDetails>,
+    /// 仅在命中 `CONTENT_FILTERED` 时保留原始事件 JSON，供管理端拒答观察诊断使用（绝不透传给 API 客户端）。
+    #[serde(skip)]
+    pub raw_payload: Option<serde_json::Value>,
 }
 
 impl MetadataEvent {
@@ -184,7 +187,13 @@ impl MetadataEvent {
 
 impl EventPayload for MetadataEvent {
     fn from_frame(frame: &Frame) -> ParseResult<Self> {
-        frame.payload_as_json()
+        let value: serde_json::Value = frame.payload_as_json()?;
+        let mut event: Self = serde_json::from_value(value.clone())
+            .map_err(crate::kiro::parser::error::ParseError::PayloadDeserialize)?;
+        if event.stop_reason.as_deref() == Some(CONTENT_FILTERED_STOP_REASON) {
+            event.raw_payload = Some(value);
+        }
+        Ok(event)
     }
 }
 

@@ -93,7 +93,10 @@ pub fn create_admin_router(state: AdminState) -> Router {
             get(super::observations::get_config).put(super::observations::set_config),
         )
         .route("/observations", get(super::observations::list))
-        .route("/observations/{id}", get(super::observations::detail))
+        .route(
+            "/observations/{id}",
+            get(super::observations::detail).delete(super::observations::delete),
+        )
         .route(
             "/credentials",
             get(get_all_credentials).post(add_credential),

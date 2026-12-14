@@ -311,13 +311,16 @@ impl Decoder {
         self.pending.push_back(encode_event(kind, payload));
     }
 
-    fn emit_usage(&mut self, usage: &Value, stop: Option<&str>) {
+    fn emit_usage(&mut self, usage: &Value, stop: Option<&str>, extra: Option<Value>) {
         let mut metadata = json!({});
         if let Some(stop) = stop {
             metadata["stopReason"] = json!(stop);
         }
         if let Some(tokens) = token_usage(usage) {
             metadata["tokenUsage"] = tokens;
+        }
+        if let Some(extra) = extra {
+            metadata["createResponseDiagnostic"] = extra;
         }
         if metadata.as_object().is_some_and(|m| !m.is_empty()) {
             self.emit("metadataEvent", metadata);
@@ -588,7 +591,9 @@ impl Decoder {
                 } else {
                     "END_TURN"
                 };
-                self.emit_usage(&response["usage"], Some(stop));
+                let diagnostic = (stop == "CONTENT_FILTERED")
+                    .then(|| create_response_refusal_diagnostic(kind, response));
+                self.emit_usage(&response["usage"], Some(stop), diagnostic);
                 self.terminal = true;
             }
             "error" | "response.failed" => {
@@ -610,7 +615,7 @@ impl Decoder {
                 // Failed responses can still contain billable partial work.
                 // Preserve reported usage before the exception; do not retry
                 // that physical response as though it had consumed nothing.
-                self.emit_usage(&event["response"]["usage"], None);
+                self.emit_usage(&event["response"]["usage"], None, None);
                 if !self.semantic && self.pending.is_empty() {
                     self.early_failure = Some((status, normalized.clone()));
                 }
@@ -635,6 +640,45 @@ impl Decoder {
         }
         Ok(())
     }
+}
+
+fn create_response_refusal_diagnostic(event_type: &str, response: &Value) -> Value {
+    let mut diag = serde_json::Map::new();
+    diag.insert("eventType".to_owned(), json!(event_type));
+    for key in ["id", "status", "model", "incomplete_details", "stop_details", "error"] {
+        if let Some(val) = response.get(key)
+            && !val.is_null()
+        {
+            diag.insert(key.to_owned(), val.clone());
+        }
+    }
+    if let Some(outputs) = response.get("output").and_then(Value::as_array) {
+        let summary: Vec<Value> = outputs
+            .iter()
+            .filter_map(|item| {
+                let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+                if kind == "reasoning" {
+                    // 仅保留推理条目类型与状态，避免把大段加密密文塞进诊断元数据
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("type".to_owned(), json!(kind));
+                    if let Some(status) = item.get("status") {
+                        obj.insert("status".to_owned(), status.clone());
+                    }
+                    if let Some(summary_val) = item.get("summary") {
+                        obj.insert("summary".to_owned(), summary_val.clone());
+                    }
+                    Some(Value::Object(obj))
+                } else {
+                    Some(item.clone())
+                }
+            })
+            .take(16)
+            .collect();
+        if !summary.is_empty() {
+            diag.insert("outputSummary".to_owned(), Value::Array(summary));
+        }
+    }
+    Value::Object(diag)
 }
 
 fn token_usage(usage: &Value) -> Option<Value> {

@@ -325,3 +325,62 @@ fn normalizes_error_codes_without_turning_model_capacity_into_account_limit() {
         assert_eq!(error["reason"], expected);
     }
 }
+
+#[tokio::test]
+async fn content_filter_incomplete_attaches_diagnostic_without_leaking_stop_details() {
+    let raw_incomplete = json!({
+        "type": "response.incomplete",
+        "response": {
+            "id": "resp_refused_1",
+            "status": "incomplete",
+            "model": "claude-opus-5",
+            "incomplete_details": {
+                "reason": "content_filter",
+                "provider_note": "internal-filter-code"
+            },
+            "output": [
+                {"type": "reasoning", "status": "completed", "encrypted_content": "HUGE_BLOB"},
+                {"type": "message", "content": [{"type": "refusal", "refusal": "The selected model cannot continue."}]}
+            ],
+            "usage": {"input_tokens": 12, "output_tokens": 4}
+        }
+    });
+    let events = decode(
+        sse(&[
+            json!({"type":"response.refusal.delta","item_id":"m1","delta":"The selected model cannot continue."}),
+            raw_incomplete,
+        ]),
+        4096,
+    )
+    .await
+    .unwrap();
+    let metadata = events
+        .iter()
+        .find_map(|ev| match ev {
+            Event::Metadata(m) => Some(m),
+            _ => None,
+        })
+        .expect("metadata event expected");
+    let info = metadata
+        .content_filter_refusal_info()
+        .expect("content_filter must map to CONTENT_FILTERED");
+    // 私有字段绝不能通过标准 Anthropic stop_details 泄漏给客户端
+    assert_eq!(
+        crate::kiro::model::events::MetadataEvent::anthropic_stop_details(&info),
+        None
+    );
+    let raw_payload = metadata
+        .raw_payload
+        .as_ref()
+        .expect("CONTENT_FILTERED metadata must keep raw_payload");
+    assert_eq!(
+        raw_payload.pointer("/createResponseDiagnostic/id"),
+        Some(&json!("resp_refused_1"))
+    );
+    assert_eq!(
+        raw_payload.pointer("/createResponseDiagnostic/incomplete_details/provider_note"),
+        Some(&json!("internal-filter-code"))
+    );
+    // 加密 reasoning 密文不应被拷贝进诊断摘要
+    assert!(!raw_payload.to_string().contains("HUGE_BLOB"));
+}

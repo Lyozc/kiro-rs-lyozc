@@ -1692,6 +1692,12 @@ pub struct StreamContext {
     refusal_info: Option<crate::kiro::model::events::Refusal>,
     /// 是否已向客户端吐出任何可见正文或 tool_use（仅思考或 0 输出时为 false，允许无缝拒答回退）
     emitted_visible_output: bool,
+    /// 是否采集上游拒答诊断文本（含隐藏/被抑制的 thinking 与原始可见正文）
+    capture_refusal_diagnostics: bool,
+    diag_thinking: String,
+    diag_thinking_truncated: bool,
+    diag_text: String,
+    diag_text_truncated: bool,
 }
 
 impl StreamContext {
@@ -1794,6 +1800,46 @@ impl StreamContext {
             returned_thinking_chars: 0,
             refusal_info: None,
             emitted_visible_output: false,
+            capture_refusal_diagnostics: false,
+            diag_thinking: String::new(),
+            diag_thinking_truncated: false,
+            diag_text: String::new(),
+            diag_text_truncated: false,
+        }
+    }
+
+    /// 启用上游拒答诊断文本缓存（仅在开启拒答自动记录/内容观察时打开，避免普通请求多余拷贝）
+    pub fn set_capture_refusal_diagnostics(&mut self, enabled: bool) {
+        self.capture_refusal_diagnostics = enabled;
+    }
+
+    pub fn diagnostic_thinking(&self) -> (&str, bool) {
+        (&self.diag_thinking, self.diag_thinking_truncated)
+    }
+
+    pub fn diagnostic_text(&self) -> (&str, bool) {
+        (&self.diag_text, self.diag_text_truncated)
+    }
+
+    fn append_diag_bounded(buf: &mut String, truncated: &mut bool, text: &str) {
+        use crate::admin::observations::REFUSAL_DIAGNOSTIC_TEXT_LIMIT;
+        if text.is_empty() || *truncated {
+            return;
+        }
+        let remaining = REFUSAL_DIAGNOSTIC_TEXT_LIMIT.saturating_sub(buf.len());
+        if remaining == 0 {
+            *truncated = true;
+            return;
+        }
+        if text.len() <= remaining {
+            buf.push_str(text);
+        } else {
+            let mut end = remaining;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            buf.push_str(&text[..end]);
+            *truncated = true;
         }
     }
 
@@ -1928,6 +1974,10 @@ impl StreamContext {
         self.thinking_text_emitted = false;
         self.visible_output_emitted = false;
         self.no_visible_output = false;
+        self.diag_thinking.clear();
+        self.diag_thinking_truncated = false;
+        self.diag_text.clear();
+        self.diag_text_truncated = false;
         self.state_manager.clear_stop_reason_for_fallback();
         events
     }
@@ -2042,7 +2092,16 @@ impl StreamContext {
     /// 处理 Kiro 事件并转换为 Anthropic SSE 事件
     pub fn process_kiro_event(&mut self, event: &Event) -> Vec<SseEvent> {
         match event {
-            Event::AssistantResponse(resp) => self.process_assistant_response(&resp.content),
+            Event::AssistantResponse(resp) => {
+                if self.capture_refusal_diagnostics {
+                    Self::append_diag_bounded(
+                        &mut self.diag_text,
+                        &mut self.diag_text_truncated,
+                        &resp.content,
+                    );
+                }
+                self.process_assistant_response(&resp.content)
+            }
             Event::ToolUse(tool_use) => self.process_tool_use(tool_use),
             Event::ReasoningContent(reasoning) => self.process_reasoning_content(reasoning),
             Event::Metadata(metadata) => {
@@ -2555,6 +2614,16 @@ impl StreamContext {
         &mut self,
         reasoning: &crate::kiro::model::events::ReasoningContentEvent,
     ) -> Vec<SseEvent> {
+        if self.capture_refusal_diagnostics
+            && let Some(text) = reasoning.text.as_deref()
+            && !text.is_empty()
+        {
+            Self::append_diag_bounded(
+                &mut self.diag_thinking,
+                &mut self.diag_thinking_truncated,
+                text,
+            );
+        }
         self.thinking_text_emitted |= reasoning.text.as_deref().is_some_and(|text| !text.trim().is_empty());
         use crate::admin::trace_db::returned_thinking_mode as rtm;
 

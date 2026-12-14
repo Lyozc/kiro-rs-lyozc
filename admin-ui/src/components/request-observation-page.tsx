@@ -1,9 +1,9 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Copy, Download, RefreshCw, ScanText } from 'lucide-react'
+import { Copy, Download, RefreshCw, ScanText, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import {
-  getObservation, getObservationConfig, getObservations, setObservationConfig,
+  deleteObservation, getObservation, getObservationConfig, getObservations, setObservationConfig,
   type ObservationConfig, type ObservationSummary,
 } from '@/api/traces'
 import { useClientKeys } from '@/hooks/use-client-keys'
@@ -23,6 +23,8 @@ const FEATURE_NAMES: Record<string, string> = {
   server_code_execution: '服务端代码执行',
 }
 const STATES = { running: '处理中', complete: '完成', error: '失败', interrupted: '中断' }
+const PREVIEW_CHAR_LIMIT = 200_000
+const RECENT_TURNS_LIMIT = 6
 
 function Features({ labels }: Pick<ObservationSummary, 'labels'>) {
   return <div className="flex max-w-md flex-wrap gap-1">{labels.length ? labels.map((label) => (
@@ -37,17 +39,126 @@ function pretty(body: string) {
   catch { return body }
 }
 
-function Detail({ id }: { id: string }) {
-  const [tab, setTab] = useState<'request' | 'response'>('request')
+function clipText(text: string, maxChars: number) {
+  if (text.length <= maxChars) return text
+  return `${text.slice(0, maxChars)}\n…（已折叠，共 ${text.length.toLocaleString()} 字符）`
+}
+
+function summarizeContent(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) {
+    if (content && typeof content === 'object') return JSON.stringify(content)
+    return ''
+  }
+  const parts: string[] = []
+  for (const item of content) {
+    if (typeof item === 'string') {
+      parts.push(item)
+      continue
+    }
+    if (!item || typeof item !== 'object') continue
+    const block = item as Record<string, unknown>
+    const kind = typeof block.type === 'string' ? block.type : ''
+    if ((kind === 'text' || kind === 'input_text' || kind === 'output_text') && typeof block.text === 'string') {
+      parts.push(block.text)
+    } else if (kind === 'tool_use' || kind === 'function_call') {
+      const name = typeof block.name === 'string' ? block.name : 'unknown'
+      const rawInput = block.input ?? block.arguments
+      const inputStr = typeof rawInput === 'string' ? rawInput : JSON.stringify(rawInput ?? {})
+      parts.push(`[tool_use ${name}] ${clipText(inputStr, 400)}`)
+    } else if (kind === 'tool_result' || kind === 'function_call_output') {
+      const inner = summarizeContent(block.content ?? block.output)
+      parts.push(`[tool_result] ${clipText(inner, 600)}`)
+    } else if (kind === 'thinking') {
+      const t = typeof block.thinking === 'string' ? block.thinking : ''
+      parts.push(`[thinking ${t.length} chars] ${clipText(t, 240)}`)
+    } else if (kind === 'image' || kind === 'image_url' || kind === 'input_image') {
+      parts.push('[image]')
+    } else if (kind === 'document' || kind === 'file' || kind === 'input_file') {
+      parts.push('[document]')
+    } else if (kind) {
+      parts.push(`[${kind}]`)
+    }
+  }
+  return parts.join('\n')
+}
+
+interface ParsedConversation {
+  systemChars: number
+  systemPreview: string
+  totalTurns: number
+  recentTurns: { index: number; role: string; text: string }[]
+}
+
+function parseConversationPreview(requestBody: string): ParsedConversation | null {
+  try {
+    const parsed = JSON.parse(requestBody) as Record<string, unknown>
+    const rawSystem = parsed.system ?? parsed.instructions
+    const systemText = summarizeContent(rawSystem)
+    const rawList = Array.isArray(parsed.messages)
+      ? parsed.messages
+      : Array.isArray(parsed.input)
+        ? parsed.input
+        : typeof parsed.input === 'string'
+          ? [{ role: 'user', content: parsed.input }]
+          : []
+    const totalTurns = rawList.length
+    const start = Math.max(0, totalTurns - RECENT_TURNS_LIMIT)
+    const recentTurns = rawList.slice(start).map((item, offset) => {
+      const msg = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>
+      const role = typeof msg.role === 'string'
+        ? msg.role
+        : typeof msg.type === 'string'
+          ? msg.type
+          : 'item'
+      const text = summarizeContent(msg.content ?? msg.output ?? msg.arguments ?? msg)
+      return { index: start + offset + 1, role, text }
+    })
+    return {
+      systemChars: systemText.length,
+      systemPreview: clipText(systemText, 1200),
+      totalTurns,
+      recentTurns,
+    }
+  } catch {
+    return null
+  }
+}
+
+function Detail({ id, hasRefusal }: { id: string; hasRefusal: boolean }) {
+  const client = useQueryClient()
+  const [tab, setTab] = useState<'diagnosis' | 'request' | 'response'>(hasRefusal ? 'diagnosis' : 'request')
+  const [showFullBody, setShowFullBody] = useState(false)
   const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ['observation-detail', id], queryFn: () => getObservation(id),
     refetchInterval: (query) => query.state.data?.state === 'running' ? 2000 : false,
   })
+  const remove = useMutation({
+    mutationFn: () => deleteObservation(id),
+    onSuccess: () => {
+      toast.success('已删除该条观察记录')
+      client.invalidateQueries({ queryKey: ['observations'] })
+      client.removeQueries({ queryKey: ['observation-detail', id] })
+    },
+    onError: () => toast.error('删除失败，请重试'),
+  })
+  const conversation = useMemo(
+    () => (data?.requestBody ? parseConversationPreview(data.requestBody) : null),
+    [data?.requestBody],
+  )
   if (isLoading) return <div className="p-5 text-sm text-muted-foreground">正在读取内容…</div>
   if (isError || !data) return <div className="p-5 text-sm">读取失败或记录已过期。<Button variant="link" onClick={() => refetch()}>重试</Button></div>
-  const request = tab === 'request'
-  const body = pretty(request ? data.requestBody : data.responseBody)
-  const truncated = request ? data.requestTruncated : data.responseTruncated
+  const activeTab = !data.refusal && tab === 'diagnosis' ? 'request' : tab
+  const diag = data.refusalDiagnostics
+  const isRequest = activeTab === 'request'
+  const rawBody = isRequest ? data.requestBody : data.responseBody
+  const formattedBody = activeTab === 'diagnosis' ? '' : (rawBody.length > PREVIEW_CHAR_LIMIT && !showFullBody ? rawBody : pretty(rawBody))
+  const isLargeFolded = activeTab !== 'diagnosis' && !showFullBody && formattedBody.length > PREVIEW_CHAR_LIMIT
+  const renderedBody = isLargeFolded
+    ? `${formattedBody.slice(0, 80_000)}\n\n... [页面预览已折叠中间 ${(formattedBody.length - 200_000).toLocaleString()} 字符，点击上方「展开全部」或「导出」查看完整原文] ...\n\n${formattedBody.slice(-120_000)}`
+    : formattedBody
+  const truncated = isRequest ? data.requestTruncated : data.responseTruncated
+  const redactedMediaCount = diag?.redactedMediaCount ?? data.refusal?.redactedMediaCount ?? 0
   const download = () => {
     const link = document.createElement('a')
     const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }))
@@ -56,37 +167,118 @@ function Detail({ id }: { id: string }) {
     link.click()
     window.setTimeout(() => URL.revokeObjectURL(url), 0)
   }
+  const copyContent = async () => {
+    const target = activeTab === 'diagnosis'
+      ? JSON.stringify({ refusal: data.refusal, refusalDiagnostics: diag, recentTurns: conversation?.recentTurns }, null, 2)
+      : rawBody
+    try { await navigator.clipboard.writeText(target); toast.success('已复制内容') }
+    catch { toast.error('复制失败，请手动选择文本') }
+  }
+  const handleDelete = () => {
+    if (!window.confirm('确认删除这条内容观察记录？删除后无法恢复。')) return
+    remove.mutate()
+  }
   return <div className="space-y-3 bg-muted/20 p-4">
     <div className="flex flex-wrap items-center justify-between gap-2">
-      <div className="flex gap-1">
-        <Button size="sm" variant={request ? 'secondary' : 'ghost'} onClick={() => setTab('request')}>原始请求</Button>
-        <Button size="sm" variant={request ? 'ghost' : 'secondary'} onClick={() => setTab('response')}>响应 / SSE</Button>
+      <div className="flex flex-wrap gap-1">
+        {data.refusal && <Button size="sm" variant={activeTab === 'diagnosis' ? 'secondary' : 'ghost'} onClick={() => setTab('diagnosis')}>拒答诊断</Button>}
+        <Button size="sm" variant={activeTab === 'request' ? 'secondary' : 'ghost'} onClick={() => { setTab('request'); setShowFullBody(false) }}>原始请求</Button>
+        <Button size="sm" variant={activeTab === 'response' ? 'secondary' : 'ghost'} onClick={() => { setTab('response'); setShowFullBody(false) }}>响应 / SSE</Button>
       </div>
-      <div className="flex gap-2">
-        <Button size="sm" variant="outline" onClick={async () => {
-          try { await navigator.clipboard.writeText(body); toast.success('已复制内容') }
-          catch { toast.error('复制失败，请手动选择文本') }
-        }}><Copy className="mr-1 h-3.5 w-3.5" />复制</Button>
+      <div className="flex flex-wrap gap-2">
+        <Button size="sm" variant="outline" onClick={copyContent}><Copy className="mr-1 h-3.5 w-3.5" />复制</Button>
         <Button size="sm" variant="outline" onClick={download}><Download className="mr-1 h-3.5 w-3.5" />导出</Button>
+        <Button size="sm" variant="outline" className="text-destructive hover:text-destructive" disabled={remove.isPending} onClick={handleDelete}>
+          <Trash2 className="mr-1 h-3.5 w-3.5" />删除
+        </Button>
       </div>
     </div>
     <div className="flex flex-wrap gap-3 text-xs text-muted-foreground">
       <span>{data.path}</span><span>HTTP {data.statusCode ?? '等待响应'}</span>
       <span>{data.contentType ?? '—'}</span><span>{STATES[data.state]}</span>
       <span>请求 {data.requestBytes.toLocaleString()} B / 响应 {data.responseBytes.toLocaleString()} B</span>
+      {diag?.storedRequestBytes != null && diag.storedRequestBytes !== data.requestBytes && (
+        <span>已存文本 {diag.storedRequestBytes.toLocaleString()} B</span>
+      )}
     </div>
     {data.refusal && <div className="space-y-1 rounded-md border bg-background p-3 text-xs">
-      <p className="font-medium">上游拒答 · {data.refusal.detail}</p>
+      <div className="flex flex-wrap items-center gap-2">
+        <p className="font-medium">上游拒答 · {data.refusal.detail}</p>
+        {redactedMediaCount > 0 && <Badge variant="secondary">已省略 {redactedMediaCount} 处媒体 base64</Badge>}
+        {(data.refusal.upstreamThinkingChars ?? 0) > 0 && (
+          <Badge variant="secondary">上游思考 {data.refusal.upstreamThinkingChars?.toLocaleString()} 字</Badge>
+        )}
+      </div>
       <div className="flex flex-wrap gap-x-3 gap-y-1 text-muted-foreground">
         <span className="break-all">追踪 ID {data.refusal.traceId}</span>
         {data.refusal.credentialId != null && <span>凭证 #{data.refusal.credentialId}</span>}
         {data.refusal.endpoint && <span>端点 {data.refusal.endpoint}</span>}
+        {(diag?.upstreamModel ?? data.refusal.upstreamModel) && (
+          <span>上游模型 {diag?.upstreamModel ?? data.refusal.upstreamModel}</span>
+        )}
         {data.refusal.upstreamStatus != null && <span>上游 HTTP {data.refusal.upstreamStatus}</span>}
       </div>
     </div>}
-    {truncated && <p className="text-xs text-amber-600 dark:text-amber-400">正文超过 256 KiB，仅保存前缀；实际转发内容保持完整。</p>}
-    {!request && data.state === 'running' && <p className="text-xs text-muted-foreground">请求仍在执行，响应正文结束或断开后保存。此处会自动刷新。</p>}
-    <pre className="max-h-[32rem] overflow-auto whitespace-pre-wrap break-all rounded-md border bg-background p-4 font-mono text-xs leading-5">{body || '暂无正文'}</pre>
+    {activeTab === 'diagnosis' && data.refusal && <div className="space-y-3">
+      {diag?.upstreamText && <div className="space-y-1.5 rounded-md border bg-background p-3">
+        <div className="flex items-center justify-between text-xs font-medium">
+          <span>上游原始回复正文</span>
+          {diag.upstreamTextTruncated && <span className="text-amber-600 dark:text-amber-400">超过 64 KiB 已截断</span>}
+        </div>
+        <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-words font-mono text-xs leading-5">{diag.upstreamText}</pre>
+      </div>}
+      {diag?.upstreamThinking && <div className="space-y-1.5 rounded-md border bg-background p-3">
+        <div className="flex items-center justify-between text-xs font-medium">
+          <span>上游思考内容（含被客户端隐藏的 thinking，共 {diag.upstreamThinking.length.toLocaleString()} 字）</span>
+          {diag.upstreamThinkingTruncated && <span className="text-amber-600 dark:text-amber-400">超过 64 KiB 已截断</span>}
+        </div>
+        <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words font-mono text-xs leading-5">{diag.upstreamThinking}</pre>
+      </div>}
+      {diag?.upstreamRawEvent != null && <div className="space-y-1.5 rounded-md border bg-background p-3">
+        <div className="text-xs font-medium">上游原始拒答帧（metadataEvent / CreateResponse 诊断）</div>
+        <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all font-mono text-xs leading-5">{JSON.stringify(diag.upstreamRawEvent, null, 2)}</pre>
+      </div>}
+      {!diag?.upstreamText && !diag?.upstreamThinking && diag?.upstreamRawEvent == null && (
+        <p className="text-xs text-muted-foreground">该记录为旧版本采集或上游未返回额外诊断字段，可切换至「原始请求」「响应 / SSE」查看。</p>
+      )}
+      {conversation && <div className="space-y-2 rounded-md border bg-background p-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-medium">
+          <span>对话末尾快捷视图（共 {conversation.totalTurns} 轮，展示最后 {conversation.recentTurns.length} 轮）</span>
+          {conversation.systemChars > 0 && <span className="text-muted-foreground">System 提示词 {conversation.systemChars.toLocaleString()} 字符</span>}
+        </div>
+        {conversation.systemChars > 0 && <details className="rounded border bg-muted/20 p-2 text-xs">
+          <summary className="cursor-pointer font-medium text-muted-foreground">展开 System 提示词摘要</summary>
+          <pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-words font-mono text-xs leading-5">{conversation.systemPreview}</pre>
+        </details>}
+        <div className="space-y-2">
+          {conversation.recentTurns.map((turn) => (
+            <div key={turn.index} className="rounded border bg-muted/10 p-2.5">
+              <div className="mb-1 flex items-center gap-2 text-[11px] text-muted-foreground">
+                <Badge variant={turn.role === 'user' ? 'default' : 'secondary'}>{turn.role}</Badge>
+                <span>第 {turn.index} 轮</span>
+              </div>
+              <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-words font-mono text-xs leading-5">{clipText(turn.text, 4000) || '（空内容）'}</pre>
+            </div>
+          ))}
+        </div>
+      </div>}
+    </div>}
+    {activeTab !== 'diagnosis' && <>
+      {isRequest && redactedMediaCount > 0 && (
+        <p className="text-xs text-muted-foreground">已将请求中的 {redactedMediaCount} 处内联 base64 图片/文件替换为长度与 SHA-256 摘要，完整保留全部文本上下文。</p>
+      )}
+      {truncated && <p className="text-xs text-amber-600 dark:text-amber-400">
+        {data.refusal && isRequest
+          ? '请求文本超过 4 MiB 上限，已保留首尾片段（含系统提示词开头与末尾触发轮次）；实际转发内容保持完整。'
+          : '正文超过 256 KiB，仅保存前缀；实际转发内容保持完整。'}
+      </p>}
+      {isLargeFolded && <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-xs">
+        <span>原文共 {formattedBody.length.toLocaleString()} 字符，页面预览已自动折叠中间部分以避免卡顿；复制/导出均为完整原文。</span>
+        <Button size="sm" variant="outline" onClick={() => setShowFullBody(true)}>展开全部</Button>
+      </div>}
+      {!isRequest && data.state === 'running' && <p className="text-xs text-muted-foreground">请求仍在执行，响应正文结束或断开后保存。此处会自动刷新。</p>}
+      <pre className="max-h-[32rem] overflow-auto whitespace-pre-wrap break-all rounded-md border bg-background p-4 font-mono text-xs leading-5">{renderedBody || '暂无正文'}</pre>
+    </>}
   </div>
 }
 
@@ -131,7 +323,7 @@ export function RequestObservationPage() {
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <label htmlFor="auto-log-refusals" className="text-sm font-medium">自动记录拒答</label>
-          <p className="mt-1 text-xs text-muted-foreground">开启后，所有客户端 Key 遇到上游内容过滤时会保存请求和响应。</p>
+          <p className="mt-1 text-xs text-muted-foreground">开启后，所有客户端 Key 遇到上游内容过滤时会无损保存完整文本上下文、上游隐藏思考与原始拒答帧。</p>
         </div>
         <Switch id="auto-log-refusals" checked={config.data?.autoLogRefusals ?? false}
           disabled={!config.data || save.isPending} onCheckedChange={(autoLogRefusals) => update({ autoLogRefusals })} />
@@ -154,7 +346,7 @@ export function RequestObservationPage() {
           </label>
         </div>
       </div>
-      <p className="text-xs leading-5 text-muted-foreground">拒答记录永久保留，条数不限。普通观察记录保留 24 小时，最多 500 条。请求和响应各保存最多 256 KiB。</p>
+      <p className="text-xs leading-5 text-muted-foreground">拒答记录永久保留且采用 gzip 压缩存储完整文本上下文（自动省略图片/文件 base64，单条文本上限 4 MiB 超限时保留首尾）并附带上游诊断详情，支持单条删除。普通观察记录保留 24 小时，最多 500 条（请求与响应各最多 256 KiB）。</p>
       {config.isError && <p className="text-sm text-destructive">配置读取失败。<Button variant="link" onClick={() => config.refetch()}>重试</Button></p>}
     </section>
     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -178,7 +370,7 @@ export function RequestObservationPage() {
     </div>
     {list.isError && <p className="text-sm text-destructive">记录读取失败，请刷新重试。</p>}
     <ConsoleTable rows={list.data?.records ?? []} columns={columns} rowKey={(row) => row.id}
-      loading={list.isLoading} renderExpandedRow={(row) => <Detail id={row.id} />}
+      loading={list.isLoading} renderExpandedRow={(row) => <Detail id={row.id} hasRefusal={Boolean(row.refusal)} />}
       empty={onlyRefusal ? '暂无已捕获的拒答记录。' : '暂无内容观察记录。'} />
     {(list.data?.total ?? 0) > 25 && <div className="flex justify-center gap-3">
       <Button size="sm" variant="outline" disabled={page === 0} onClick={() => setPage(page - 1)}>上一页</Button>

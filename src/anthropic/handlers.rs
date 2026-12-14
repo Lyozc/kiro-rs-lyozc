@@ -175,6 +175,8 @@ pub(crate) struct RequestTracer {
     fallback_model: parking_lot::Mutex<Option<String>>,
     /// 上游内容过滤拒答的原始说明（如 `CYBER: ...` / `CONTENT_FILTERED` / `sticky_session_fallback`）
     refusal_detail: parking_lot::Mutex<Option<String>>,
+    /// 映射后实际发往上游的模型 ID（用于拒答诊断对照客户端模型名）
+    upstream_model: parking_lot::Mutex<Option<String>>,
     refusal_capture: Option<super::observation::RefusalCapture>,
     /// 是否已落库。[`finalize`](Self::finalize) 首次进入即置位，保证同一条 trace
     /// 只写一行；[`Drop`] 兜底时据此判断「本请求从未正常收尾」。
@@ -250,6 +252,15 @@ struct RequestTraceOptions {
     started_at: Instant,
 }
 
+pub(super) struct UpstreamRefusalSnapshot<'a> {
+    pub raw_event: Option<&'a serde_json::Value>,
+    pub thinking: &'a str,
+    pub thinking_truncated: bool,
+    pub text: &'a str,
+    pub text_truncated: bool,
+    pub upstream_model: Option<&'a str>,
+}
+
 impl RequestTracer {
     fn new(state: &AppState, options: RequestTraceOptions) -> Self {
         Self {
@@ -271,6 +282,7 @@ impl RequestTracer {
             stop_reason: parking_lot::Mutex::new(None),
             fallback_model: parking_lot::Mutex::new(None),
             refusal_detail: parking_lot::Mutex::new(None),
+            upstream_model: parking_lot::Mutex::new(None),
             refusal_capture: options.key_ctx.refusal_capture,
             finalized: std::sync::atomic::AtomicBool::new(false),
             upstream_headers_received: std::sync::atomic::AtomicBool::new(false),
@@ -324,11 +336,20 @@ impl RequestTracer {
         }
     }
 
+    pub(crate) fn set_upstream_model(&self, model: impl Into<String>) {
+        *self.upstream_model.lock() = Some(model.into());
+    }
+
+    pub(crate) fn has_refusal_capture(&self) -> bool {
+        self.refusal_capture.is_some()
+    }
+
     pub(super) fn record_upstream_refusal(
         &self,
         provider: &crate::kiro::provider::KiroProvider,
         credential_id: u64,
         info: &crate::kiro::model::events::Refusal,
+        snapshot: UpstreamRefusalSnapshot<'_>,
     ) {
         provider.token_manager().report_content_refusal(credential_id);
         let Some(capture) = &self.refusal_capture else {
@@ -341,14 +362,106 @@ impl RequestTracer {
         let attempts = self.attempts.lock();
         let last = attempts.last();
         let detail = crate::kiro::model::events::MetadataEvent::format_refusal_detail(info);
-        *captured = Some(crate::admin::observations::ObservedRefusal {
-            trace_id: self.trace_id.clone(),
-            model: self.model.clone(),
-            detail: crate::admin::trace_db::truncate_snippet(&detail).unwrap_or_default(),
-            credential_id: last.map(|attempt| attempt.credential_id),
-            endpoint: last.map(|attempt| attempt.endpoint.clone()),
-            upstream_status: last.and_then(|attempt| attempt.http_status),
+        let upstream_model = snapshot
+            .upstream_model
+            .map(str::to_owned)
+            .or_else(|| self.upstream_model.lock().clone())
+            .or_else(|| {
+                snapshot
+                    .raw_event
+                    .and_then(|v| v.pointer("/createResponseDiagnostic/model"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+            });
+        let (thinking_opt, thinking_truncated, thinking_chars) = if snapshot.thinking.is_empty() {
+            (None, snapshot.thinking_truncated, None)
+        } else {
+            let (bounded, cut) = super::observation::truncate_utf8_prefix(
+                snapshot.thinking,
+                crate::admin::observations::REFUSAL_DIAGNOSTIC_TEXT_LIMIT,
+            );
+            let chars = snapshot.thinking.chars().count();
+            (Some(bounded), snapshot.thinking_truncated || cut, Some(chars))
+        };
+        let (text_opt, text_truncated) = if snapshot.text.is_empty() {
+            (None, snapshot.text_truncated)
+        } else {
+            let (bounded, cut) = super::observation::truncate_utf8_prefix(
+                snapshot.text,
+                crate::admin::observations::REFUSAL_DIAGNOSTIC_TEXT_LIMIT,
+            );
+            (Some(bounded), snapshot.text_truncated || cut)
+        };
+        *captured = Some(super::observation::CapturedRefusal {
+            summary: crate::admin::observations::ObservedRefusal {
+                trace_id: self.trace_id.clone(),
+                model: self.model.clone(),
+                detail: crate::admin::trace_db::truncate_snippet(&detail).unwrap_or_default(),
+                credential_id: last.map(|attempt| attempt.credential_id).or(Some(credential_id)),
+                endpoint: last.map(|attempt| attempt.endpoint.clone()),
+                upstream_status: last.and_then(|attempt| attempt.http_status),
+                upstream_model: upstream_model.clone(),
+                upstream_thinking_chars: thinking_chars,
+                redacted_media_count: None,
+            },
+            diagnostics: crate::admin::observations::RefusalDiagnostics {
+                upstream_model,
+                upstream_thinking: thinking_opt,
+                upstream_thinking_truncated: thinking_truncated,
+                upstream_text: text_opt,
+                upstream_text_truncated: text_truncated,
+                upstream_raw_event: snapshot.raw_event.cloned(),
+                redacted_media_count: None,
+                stored_request_bytes: None,
+            },
         });
+    }
+
+    /// 若拒答事件之后（EOF 前）又收到尾随的 thinking / 正文帧，补齐已捕获的诊断文本。
+    pub(super) fn refresh_upstream_refusal_output(
+        &self,
+        thinking: &str,
+        thinking_truncated: bool,
+        text: &str,
+        text_truncated: bool,
+    ) {
+        let Some(capture) = &self.refusal_capture else {
+            return;
+        };
+        let mut guard = capture.lock();
+        let Some(captured) = guard.as_mut() else {
+            return;
+        };
+        if captured.summary.trace_id != self.trace_id {
+            return;
+        }
+        let prev_thinking_len = captured
+            .diagnostics
+            .upstream_thinking
+            .as_ref()
+            .map_or(0, String::len);
+        if thinking.len() > prev_thinking_len {
+            let (bounded, cut) = super::observation::truncate_utf8_prefix(
+                thinking,
+                crate::admin::observations::REFUSAL_DIAGNOSTIC_TEXT_LIMIT,
+            );
+            captured.summary.upstream_thinking_chars = Some(thinking.chars().count());
+            captured.diagnostics.upstream_thinking = Some(bounded);
+            captured.diagnostics.upstream_thinking_truncated = thinking_truncated || cut;
+        }
+        let prev_text_len = captured
+            .diagnostics
+            .upstream_text
+            .as_ref()
+            .map_or(0, String::len);
+        if text.len() > prev_text_len {
+            let (bounded, cut) = super::observation::truncate_utf8_prefix(
+                text,
+                crate::admin::observations::REFUSAL_DIAGNOSTIC_TEXT_LIMIT,
+            );
+            captured.diagnostics.upstream_text = Some(bounded);
+            captured.diagnostics.upstream_text_truncated = text_truncated || cut;
+        }
     }
 
     /// 记录本次请求触发了拒答自动回退（含目标模型与原始拒答详情）。
@@ -1518,6 +1631,12 @@ pub(super) async fn post_messages_inner_impl(
         &conversion_result.known_tool_names,
     );
     let upstream_thinking = conversion_result.upstream_thinking;
+    let upstream_model_id = conversion_result
+        .conversation_state
+        .current_message
+        .user_input_message
+        .model_id
+        .clone();
     let kiro_request = KiroRequest {
         conversation_state: conversion_result.conversation_state,
         profile_arn: None,
@@ -1582,6 +1701,7 @@ pub(super) async fn post_messages_inner_impl(
         },
     ));
     tracer.set_thinking_request(client_effort, upstream_thinking);
+    tracer.set_upstream_model(upstream_model_id);
 
     // Responses reasoning requests must expose native reasoning even when the
     // global Anthropic compatibility flag is disabled; the Responses adapter
@@ -1725,6 +1845,7 @@ async fn handle_stream_request(
         known_tool_names,
     );
     ctx.set_stream_native_reasoning(stream_native_reasoning);
+    ctx.set_capture_refusal_diagnostics(tracer.has_refusal_capture());
     ctx.set_invoke_tool_schemas(invoke_tool_schemas);
     ctx.cache_usage = cache_usage;
     ctx.signature_metadata_compat = signature_metadata_compat;
@@ -1868,8 +1989,20 @@ fn create_sse_stream(
                                                     && let Event::Metadata(metadata) = &event
                                                     && let Some(info) = metadata.content_filter_refusal_info()
                                                 {
+                                                    let (thinking, thinking_truncated) = ctx.diagnostic_thinking();
+                                                    let (text, text_truncated) = ctx.diagnostic_text();
                                                     settlement.tracer.record_upstream_refusal(
-                                                        &provider, settlement.credential_id, &info,
+                                                        &provider,
+                                                        settlement.credential_id,
+                                                        &info,
+                                                        UpstreamRefusalSnapshot {
+                                                            raw_event: metadata.raw_payload.as_ref(),
+                                                            thinking,
+                                                            thinking_truncated,
+                                                            text,
+                                                            text_truncated,
+                                                            upstream_model: None,
+                                                        },
                                                     );
                                                 }
                                                 let generated = ctx.process_kiro_event(&event);
@@ -1915,6 +2048,16 @@ fn create_sse_stream(
                             if decoder.has_pending_data() {
                                 let bytes = settlement.interrupt(&mut ctx, Vec::new(), &StreamFailure::interrupted("upstream ended with an incomplete event frame"), "Upstream ended with an incomplete event frame", sent_bytes);
                                 return Some((stream::iter(bytes), (body_stream, ctx, decoder, true, ping_interval, settlement, sent_bytes, attempt_bytes, provider, group, refusal_fallback)));
+                            }
+                            if ctx.is_refused() {
+                                let (thinking, thinking_truncated) = ctx.diagnostic_thinking();
+                                let (text, text_truncated) = ctx.diagnostic_text();
+                                settlement.tracer.refresh_upstream_refusal_output(
+                                    thinking,
+                                    thinking_truncated,
+                                    text,
+                                    text_truncated,
+                                );
                             }
                             // 命中 CONTENT_FILTERED 且尚未输出可见正文/工具调用时，按配置无缝回退到目标模型。
                             if ctx.can_refusal_fallback() {
@@ -2713,7 +2856,19 @@ async fn execute_non_stream_request_inner(
                                 }
                                 if let Some(info) = metadata.content_filter_refusal_info() {
                                     if refusal_info.is_none() {
-                                        tracer.record_upstream_refusal(&provider, credential_id, &info);
+                                        tracer.record_upstream_refusal(
+                                            &provider,
+                                            credential_id,
+                                            &info,
+                                            UpstreamRefusalSnapshot {
+                                                raw_event: metadata.raw_payload.as_ref(),
+                                                thinking: &native_thinking,
+                                                thinking_truncated: false,
+                                                text: &text_content,
+                                                text_truncated: false,
+                                                upstream_model: None,
+                                            },
+                                        );
                                     }
                                     tracing::warn!(
                                         "上游内容过滤拒答: {}",
@@ -2795,6 +2950,9 @@ async fn execute_non_stream_request_inner(
 
         decoder.finish_cost(true).await;
         let refused = refusal_info.is_some();
+        if refused {
+            tracer.refresh_upstream_refusal_output(&native_thinking, false, &text_content, false);
+        }
 
         // 非流式路径尚未向客户端发送任何字节：若命中允许回退的 CONTENT_FILTERED 且未产出可见正文/工具，
         // 自动切换目标模型重跑一次。
@@ -3479,6 +3637,12 @@ pub(super) async fn post_messages_cc_inner_impl(
         &conversion_result.known_tool_names,
     );
     let upstream_thinking = conversion_result.upstream_thinking;
+    let upstream_model_id = conversion_result
+        .conversation_state
+        .current_message
+        .user_input_message
+        .model_id
+        .clone();
     let kiro_request = KiroRequest {
         conversation_state: conversion_result.conversation_state,
         profile_arn: None,
@@ -3542,6 +3706,7 @@ pub(super) async fn post_messages_cc_inner_impl(
         },
     ));
     tracer.set_thinking_request(client_effort, upstream_thinking);
+    tracer.set_upstream_model(upstream_model_id);
 
     let extract_thinking =
         (state.extract_thinking || payload.output_config.is_some()) && thinking_enabled;
@@ -3989,6 +4154,7 @@ mod tests {
             stop_reason: parking_lot::Mutex::new(None),
             fallback_model: parking_lot::Mutex::new(None),
             refusal_detail: parking_lot::Mutex::new(None),
+            upstream_model: parking_lot::Mutex::new(None),
             refusal_capture: None,
             finalized: std::sync::atomic::AtomicBool::new(false),
             upstream_headers_received: std::sync::atomic::AtomicBool::new(false),
@@ -4069,6 +4235,7 @@ mod tests {
             stop_reason: parking_lot::Mutex::new(None),
             fallback_model: parking_lot::Mutex::new(None),
             refusal_detail: parking_lot::Mutex::new(None),
+            upstream_model: parking_lot::Mutex::new(None),
             refusal_capture: None,
             finalized: std::sync::atomic::AtomicBool::new(false),
             upstream_headers_received: std::sync::atomic::AtomicBool::new(false),
@@ -4110,6 +4277,7 @@ mod tests {
             stop_reason: parking_lot::Mutex::new(None),
             fallback_model: parking_lot::Mutex::new(None),
             refusal_detail: parking_lot::Mutex::new(None),
+            upstream_model: parking_lot::Mutex::new(None),
             refusal_capture: None,
             finalized: std::sync::atomic::AtomicBool::new(false),
             upstream_headers_received: std::sync::atomic::AtomicBool::new(false),
@@ -4173,6 +4341,7 @@ mod tests {
                 stop_reason: parking_lot::Mutex::new(None),
                 fallback_model: parking_lot::Mutex::new(None),
                 refusal_detail: parking_lot::Mutex::new(None),
+                upstream_model: parking_lot::Mutex::new(None),
                 refusal_capture: None,
                 finalized: std::sync::atomic::AtomicBool::new(false),
                 upstream_headers_received: std::sync::atomic::AtomicBool::new(false),
@@ -4223,6 +4392,7 @@ mod tests {
                 stop_reason: parking_lot::Mutex::new(None),
                 fallback_model: parking_lot::Mutex::new(None),
                 refusal_detail: parking_lot::Mutex::new(None),
+                upstream_model: parking_lot::Mutex::new(None),
                 refusal_capture: None,
                 finalized: std::sync::atomic::AtomicBool::new(false),
                 upstream_headers_received: std::sync::atomic::AtomicBool::new(false),
@@ -4270,6 +4440,7 @@ mod tests {
                 stop_reason: parking_lot::Mutex::new(None),
                 fallback_model: parking_lot::Mutex::new(None),
                 refusal_detail: parking_lot::Mutex::new(None),
+                upstream_model: parking_lot::Mutex::new(None),
                 refusal_capture: None,
                 finalized: std::sync::atomic::AtomicBool::new(false),
                 upstream_headers_received: std::sync::atomic::AtomicBool::new(false),
@@ -4311,6 +4482,7 @@ mod tests {
                 stop_reason: parking_lot::Mutex::new(None),
                 fallback_model: parking_lot::Mutex::new(None),
                 refusal_detail: parking_lot::Mutex::new(None),
+                upstream_model: parking_lot::Mutex::new(None),
                 refusal_capture: None,
                 finalized: std::sync::atomic::AtomicBool::new(false),
                 upstream_headers_received: std::sync::atomic::AtomicBool::new(false),
@@ -4348,6 +4520,7 @@ mod tests {
                 stop_reason: parking_lot::Mutex::new(None),
                 fallback_model: parking_lot::Mutex::new(None),
                 refusal_detail: parking_lot::Mutex::new(None),
+                upstream_model: parking_lot::Mutex::new(None),
                 refusal_capture: None,
                 finalized: std::sync::atomic::AtomicBool::new(false),
                 upstream_headers_received: std::sync::atomic::AtomicBool::new(true),

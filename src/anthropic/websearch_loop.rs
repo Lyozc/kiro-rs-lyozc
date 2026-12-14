@@ -454,7 +454,19 @@ async fn decode_round(
                     }
                     if let Some(info) = metadata.content_filter_refusal_info() {
                         if refusal_info.is_none() {
-                            tracer.record_upstream_refusal(provider, credential_id, &info);
+                            tracer.record_upstream_refusal(
+                                provider,
+                                credential_id,
+                                &info,
+                                super::handlers::UpstreamRefusalSnapshot {
+                                    raw_event: metadata.raw_payload.as_ref(),
+                                    thinking: &thinking,
+                                    thinking_truncated: false,
+                                    text: &text,
+                                    text_truncated: false,
+                                    upstream_model: Some(model),
+                                },
+                            );
                         }
                         tracing::warn!(
                             "上游内容过滤拒答: {}",
@@ -505,6 +517,10 @@ async fn decode_round(
     }
 
     decoder.finish_cost(stream_error.is_none()).await;
+
+    if refusal_info.is_some() {
+        tracer.refresh_upstream_refusal_output(&thinking, false, &text, false);
+    }
 
     if !is_refusal(&stop_reason_override) {
         match native_stop_reason.as_deref() {
