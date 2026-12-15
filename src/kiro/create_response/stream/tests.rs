@@ -383,4 +383,43 @@ async fn content_filter_incomplete_attaches_diagnostic_without_leaking_stop_deta
     );
     // 加密 reasoning 密文不应被拷贝进诊断摘要
     assert!(!raw_payload.to_string().contains("HUGE_BLOB"));
+    // response.refusal.delta 必须带有 is_refusal=true，避免被网关误判为“已吐出正常可见正文”
+    let refusal_ev = events
+        .iter()
+        .find_map(|ev| match ev {
+            Event::AssistantResponse(a) => Some(a),
+            _ => None,
+        })
+        .expect("refusal text event expected");
+    assert_eq!(refusal_ev.content, "The selected model cannot continue.");
+    assert!(refusal_ev.is_refusal);
+}
+
+#[tokio::test]
+async fn refusal_done_sets_kiro_refusal_flag_distinct_from_output_text() {
+    let events = decode(
+        sse(&[
+            json!({"type":"response.output_text.delta","item_id":"m0","delta":"normal"}),
+            json!({"type":"response.refusal.done","item_id":"m1","refusal":"The selected model cannot continue."}),
+            completed(),
+        ]),
+        4096,
+    )
+    .await
+    .unwrap();
+    let assistant_events: Vec<_> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            Event::AssistantResponse(a) => Some(a),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(assistant_events.len(), 2);
+    assert_eq!(assistant_events[0].content, "normal");
+    assert!(!assistant_events[0].is_refusal);
+    assert_eq!(
+        assistant_events[1].content,
+        "The selected model cannot continue."
+    );
+    assert!(assistant_events[1].is_refusal);
 }

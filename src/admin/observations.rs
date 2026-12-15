@@ -61,6 +61,32 @@ pub struct ObservedRefusal {
     pub redacted_media_count: Option<usize>,
 }
 
+/// 拒答自动回退后，若回退模型再次拒答时记录的二次拒答诊断详情
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FallbackRefusalDiagnostics {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub upstream_thinking_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_text: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub upstream_text_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_raw_event: Option<serde_json::Value>,
+}
+
 /// 拒答记录的上游诊断详情（单独列存库，仅在展开详情时读取，避免拖慢列表轮询）
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -87,6 +113,9 @@ pub struct RefusalDiagnostics {
     /// 剥离 base64 后保存的请求文本字节数
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stored_request_bytes: Option<usize>,
+    /// 若触发了拒答自动回退且回退模型也再次拒答，保留回退轮次的完整上游诊断
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_refusal: Option<FallbackRefusalDiagnostics>,
 }
 
 impl RefusalDiagnostics {
@@ -97,6 +126,7 @@ impl RefusalDiagnostics {
             && self.upstream_raw_event.is_none()
             && self.redacted_media_count.is_none()
             && self.stored_request_bytes.is_none()
+            && self.fallback_refusal.is_none()
     }
 }
 
@@ -687,6 +717,7 @@ mod tests {
             upstream_raw_event: Some(json!({"stopReason":"CONTENT_FILTERED","createResponseDiagnostic":{"id":"resp_1"}})),
             redacted_media_count: Some(2),
             stored_request_bytes: Some(large_text.len()),
+            fallback_refusal: None,
         };
         store
             .insert_observation_with_diagnostics(&record, &large_text, "sse-body", Some(&diag))

@@ -79,6 +79,9 @@ enum EmptyToolResultDisposition {
 struct RoundOutcome {
     /// Accumulated assistant text
     text: String,
+    /// Buffered upstream explicit refusal text (e.g. CreateResponse `response.refusal.*`)
+    /// kept out of `text` and incremental streaming until fallback eligibility is resolved.
+    refusal_text: String,
     /// Byte length of the stable visible prefix already delivered in this round.
     /// Full text is retained for history, tool recovery and stop-reason handling.
     streamed_prefix_bytes: usize,
@@ -375,6 +378,7 @@ async fn decode_round(
     let mut decoder = EventStreamDecoder::new().with_cost_meter(call.cost_meter);
 
     let mut text = String::new();
+    let mut refusal_text = String::new();
     let mut thinking = String::new();
     // id -> (name, json_buffer), preserving the order of appearance
     let mut buffers: std::collections::HashMap<String, (String, String)> =
@@ -426,8 +430,17 @@ async fn decode_round(
             };
             match event {
                 Event::AssistantResponse(resp) => {
-                    append_assistant_text(&mut text, &mut incremental, &mut emitter, &resp.content)
-                        .await;
+                    if resp.is_refusal && text.trim().is_empty() {
+                        refusal_text.push_str(&resp.content);
+                    } else {
+                        if !refusal_text.is_empty() {
+                            let pending = std::mem::take(&mut refusal_text);
+                            append_assistant_text(&mut text, &mut incremental, &mut emitter, &pending)
+                                .await;
+                        }
+                        append_assistant_text(&mut text, &mut incremental, &mut emitter, &resp.content)
+                            .await;
+                    }
                 }
                 Event::ReasoningContent(r) => {
                     if let Some(t) = &r.text {
@@ -454,6 +467,13 @@ async fn decode_round(
                     }
                     if let Some(info) = metadata.content_filter_refusal_info() {
                         if refusal_info.is_none() {
+                            let diag_text_owned;
+                            let diag_text = if refusal_text.is_empty() {
+                                text.as_str()
+                            } else {
+                                diag_text_owned = format!("{text}{refusal_text}");
+                                diag_text_owned.as_str()
+                            };
                             tracer.record_upstream_refusal(
                                 provider,
                                 credential_id,
@@ -462,7 +482,7 @@ async fn decode_round(
                                     raw_event: metadata.raw_payload.as_ref(),
                                     thinking: &thinking,
                                     thinking_truncated: false,
-                                    text: &text,
+                                    text: diag_text,
                                     text_truncated: false,
                                     upstream_model: Some(model),
                                 },
@@ -519,7 +539,14 @@ async fn decode_round(
     decoder.finish_cost(stream_error.is_none()).await;
 
     if refusal_info.is_some() {
-        tracer.refresh_upstream_refusal_output(&thinking, false, &text, false);
+        let diag_text_owned;
+        let diag_text = if refusal_text.is_empty() {
+            text.as_str()
+        } else {
+            diag_text_owned = format!("{text}{refusal_text}");
+            diag_text_owned.as_str()
+        };
+        tracer.refresh_upstream_refusal_output(&thinking, false, diag_text, false);
     }
 
     if !is_refusal(&stop_reason_override) {
@@ -569,6 +596,7 @@ async fn decode_round(
 
     RoundOutcome {
         text,
+        refusal_text,
         streamed_prefix_bytes: incremental.emitted_bytes,
         thinking,
         tool_uses,
@@ -1799,6 +1827,7 @@ async fn run_web_search_loop_inner(
 
     for round_idx in 0..=MAX_WEB_SEARCH_ROUNDS {
         let mut empty_retries = 0usize;
+        let mut pending_sticky_fallback: Option<WebSearchRefusalFallback> = None;
         let mut round = loop {
             let round_fallback_input_tokens = token::count_all_tokens_ref(
                 &payload.model,
@@ -1812,7 +1841,7 @@ async fn run_web_search_loop_inner(
                 Some(cache) => super::cache_metering::compute_cache_usage(cache, &payload, key_id).await,
                 None => CacheUsage::default(),
             };
-            let (round, credential_id) = match run_round(
+            let (mut round, credential_id) = match run_round(
                 &provider,
                 &payload,
                 round_fallback_input_tokens,
@@ -1912,6 +1941,7 @@ async fn run_web_search_loop_inner(
                     .as_ref()
                     .and_then(|r| r.category.as_deref());
                 if round.streamed_prefix_bytes == 0
+                    && round.text.trim().is_empty()
                     && crate::model::refusal_fallback::RefusalFallbackManager::is_fallback_eligible_category(category)
                 {
                     if let Some(fb) = refusal_fallback.take() {
@@ -1928,14 +1958,16 @@ async fn run_web_search_loop_inner(
                             refusal = %detail,
                             "web_search 循环命中内容过滤拒答，自动回退至目标模型重跑本轮"
                         );
-                        fb.manager.record_session_fallback(
-                            &fb.conversation_id,
-                            &fb.original_model,
-                            &fb.target_model,
-                        );
+                        fb.manager.record_fallback_triggered();
                         tracer.record_refusal_fallback(&fb.target_model, detail);
+                        tracer.set_upstream_model(
+                            super::converter::map_model(&fb.target_model)
+                                .as_deref()
+                                .unwrap_or(&fb.target_model),
+                        );
                         tracer.clear_upstream_effort();
-                        payload.model = fb.target_model;
+                        payload.model = fb.target_model.clone();
+                        pending_sticky_fallback = Some(fb);
                         continue;
                     }
                 }
@@ -1944,6 +1976,16 @@ async fn run_web_search_loop_inner(
                         crate::kiro::model::events::MetadataEvent::format_refusal_detail(info),
                     );
                 }
+            } else if let Some(fb) = pending_sticky_fallback.take() {
+                fb.manager.bind_sticky_session(
+                    &fb.conversation_id,
+                    &fb.original_model,
+                    &fb.target_model,
+                );
+            }
+
+            if !round.refusal_text.is_empty() {
+                round.text.push_str(&std::mem::take(&mut round.refusal_text));
             }
 
             // Only surface reasoning from the accepted attempt. An empty attempt is
@@ -3116,6 +3158,7 @@ mod tests {
     fn round_outcome(text: &str, tool_uses: Vec<CompletedToolUse>) -> RoundOutcome {
         RoundOutcome {
             text: text.to_string(),
+            refusal_text: String::new(),
             streamed_prefix_bytes: 0,
             thinking: String::new(),
             tool_uses,

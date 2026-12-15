@@ -275,14 +275,18 @@ impl RefusalFallbackManager {
         None
     }
 
-    /// 记录一次成功触发的拒答回退，并按 TTL 绑定会话粘性
-    pub fn record_session_fallback(
+    /// 记录一次触发的拒答回退计数（无论回退结果是否再次拒答均计入统计）
+    pub fn record_fallback_triggered(&self) {
+        self.fallback_triggered.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// 绑定同会话粘性回退（仅在回退模型成功返回非拒答结果后调用）
+    pub fn bind_sticky_session(
         &self,
         conversation_id: &str,
         requested_model: &str,
         target_model: &str,
     ) {
-        self.fallback_triggered.fetch_add(1, Ordering::Relaxed);
         if conversation_id.is_empty() {
             return;
         }
@@ -318,6 +322,18 @@ impl RefusalFallbackManager {
                 expires_at: now + Duration::from_secs(ttl_secs),
             },
         );
+    }
+
+    /// 记录一次成功触发的拒答回退，并按 TTL 绑定会话粘性
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn record_session_fallback(
+        &self,
+        conversation_id: &str,
+        requested_model: &str,
+        target_model: &str,
+    ) {
+        self.record_fallback_triggered();
+        self.bind_sticky_session(conversation_id, requested_model, target_model);
     }
 
     /// 清理所有已过期的会话粘性绑定

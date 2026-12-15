@@ -456,29 +456,38 @@ impl Decoder {
                     .get("delta")
                     .and_then(Value::as_str)
                     .ok_or_else(|| invalid("Invalid CreateResponse text delta"))?;
-                if kind == "response.refusal.delta" {
+                let is_refusal = kind == "response.refusal.delta";
+                if is_refusal {
                     self.refusal_seen.insert(key);
+                    self.emit(
+                        "assistantResponseEvent",
+                        json!({"content": delta, "kiroRefusal": true}),
+                    );
                 } else {
                     self.text_seen.insert(key);
+                    self.emit("assistantResponseEvent", json!({"content": delta}));
                 }
-                self.emit("assistantResponseEvent", json!({"content":delta}));
             }
             "response.output_text.done" | "response.refusal.done" => {
-                let seen = if kind == "response.refusal.done" {
+                let is_refusal = kind == "response.refusal.done";
+                let seen = if is_refusal {
                     self.refusal_seen.contains(&key)
                 } else {
                     self.text_seen.contains(&key)
                 };
                 if !seen {
                     if let Some(text) = event
-                        .get(if kind == "response.refusal.done" {
-                            "refusal"
-                        } else {
-                            "text"
-                        })
+                        .get(if is_refusal { "refusal" } else { "text" })
                         .and_then(Value::as_str)
                     {
-                        self.emit("assistantResponseEvent", json!({"content":text}));
+                        if is_refusal {
+                            self.emit(
+                                "assistantResponseEvent",
+                                json!({"content": text, "kiroRefusal": true}),
+                            );
+                        } else {
+                            self.emit("assistantResponseEvent", json!({"content": text}));
+                        }
                     }
                 }
             }

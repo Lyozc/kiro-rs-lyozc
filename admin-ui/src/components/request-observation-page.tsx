@@ -238,7 +238,25 @@ function Detail({ id, hasRefusal }: { id: string; hasRefusal: boolean }) {
         <div className="text-xs font-medium">上游原始拒答帧（metadataEvent / CreateResponse 诊断）</div>
         <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all font-mono text-xs leading-5">{JSON.stringify(diag.upstreamRawEvent, null, 2)}</pre>
       </div>}
-      {!diag?.upstreamText && !diag?.upstreamThinking && diag?.upstreamRawEvent == null && (
+      {diag?.fallbackRefusal && <div className="space-y-2 rounded-md border border-amber-500/30 bg-amber-500/5 p-3">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+          <span className="font-medium text-amber-700 dark:text-amber-300">回退模型再次拒答</span>
+          {diag.fallbackRefusal.upstreamModel && <span>模型 {diag.fallbackRefusal.upstreamModel}</span>}
+          {diag.fallbackRefusal.credentialId != null && <span>凭证 #{diag.fallbackRefusal.credentialId}</span>}
+          {diag.fallbackRefusal.endpoint && <span>端点 {diag.fallbackRefusal.endpoint}</span>}
+          {diag.fallbackRefusal.detail && <span className="text-muted-foreground">{diag.fallbackRefusal.detail}</span>}
+        </div>
+        {diag.fallbackRefusal.upstreamText && <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded border bg-background p-2 font-mono text-xs leading-5">{diag.fallbackRefusal.upstreamText}</pre>}
+        {diag.fallbackRefusal.upstreamThinking && <details className="rounded border bg-background p-2 text-xs">
+          <summary className="cursor-pointer font-medium text-muted-foreground">展开回退模型思考内容（{diag.fallbackRefusal.upstreamThinking.length.toLocaleString()} 字）</summary>
+          <pre className="mt-2 max-h-56 overflow-auto whitespace-pre-wrap break-words font-mono text-xs leading-5">{diag.fallbackRefusal.upstreamThinking}</pre>
+        </details>}
+        {diag.fallbackRefusal.upstreamRawEvent != null && <details className="rounded border bg-background p-2 text-xs">
+          <summary className="cursor-pointer font-medium text-muted-foreground">展开回退模型原始拒答帧</summary>
+          <pre className="mt-2 max-h-56 overflow-auto whitespace-pre-wrap break-all font-mono text-xs leading-5">{JSON.stringify(diag.fallbackRefusal.upstreamRawEvent, null, 2)}</pre>
+        </details>}
+      </div>}
+      {!diag?.upstreamText && !diag?.upstreamThinking && diag?.upstreamRawEvent == null && !diag?.fallbackRefusal && (
         <p className="text-xs text-muted-foreground">该记录为旧版本采集或上游未返回额外诊断字段，可切换至「原始请求」「响应 / SSE」查看。</p>
       )}
       {conversation && <div className="space-y-2 rounded-md border bg-background p-3">

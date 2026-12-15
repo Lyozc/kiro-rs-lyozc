@@ -2443,6 +2443,30 @@ impl MultiTokenManager {
             .any(|entry| self.entry_available_for_request(entry, model, group, now))
     }
 
+    /// 只读检查指定模型与分组下是否存在未禁用且未标记为不支持该模型的凭据（不触发自愈）。
+    pub fn supports_model_in_pool(&self, model: &str, group: Option<&str>) -> bool {
+        let entries = self.entries.lock();
+        entries.iter().any(|entry| {
+            !entry.disabled
+                && group_matches(&entry.credentials.groups, group)
+                && self.cached_model_support(entry.id, Some(model))
+                    != CachedModelSupport::Unsupported
+        })
+    }
+
+    /// 只读检查指定模型与分组下是否存在当前立即可用（未禁用且未冷却）的凭据（不触发自愈）。
+    pub fn has_ready_credentials_for_model(&self, model: &str, group: Option<&str>) -> bool {
+        let entries = self.entries.lock();
+        let now = Instant::now();
+        entries.iter().any(|entry| {
+            !entry.disabled
+                && !entry.is_cooling(now)
+                && group_matches(&entry.credentials.groups, group)
+                && self.cached_model_support(entry.id, Some(model))
+                    != CachedModelSupport::Unsupported
+        })
+    }
+
     /// 检查指定模型和分组下是否有可用的凭据（不考虑滑动窗口 RPM 限流）。
     /// 如果全部被自动禁用但满足自愈条件，会自动尝试一次自愈。
     pub fn has_available_credentials(&self, model: Option<&str>, group: Option<&str>) -> bool {

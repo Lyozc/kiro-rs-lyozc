@@ -260,6 +260,43 @@ fn failure(status: StatusCode, message: &str) -> Response {
         .into_response()
 }
 
+/// 内部身份分类 / 复核子请求优先使用审核更宽松且开销更低的 4.x Claude 模型，
+/// 避免把包含 `gateway` / `upstream` / 业务代码片段的检测提示发给高敏的 5 系模型
+/// （如 `claude-opus-5.5`）触发误杀 `CONTENT_FILTERED` 并连带冷却凭据。
+const PREFERRED_CHECK_MODELS: [&str; 4] = [
+    "claude-sonnet-4.6",
+    "claude-sonnet-4.5",
+    "claude-haiku-4.5",
+    "claude-opus-4.8",
+];
+
+fn choose_check_model(state: &AppState, key: &KeyContext, requested_model: &str) -> String {
+    let mapped = super::converter::map_model(requested_model)
+        .unwrap_or_else(|| requested_model.to_owned());
+    // 若客户端本就请求 4.x Sonnet / Haiku，直接沿用，不反向升级。
+    if matches!(
+        mapped.as_str(),
+        "claude-haiku-4.5" | "claude-sonnet-4.5" | "claude-sonnet-4.6"
+    ) {
+        return mapped;
+    }
+    let Some(provider) = state.kiro_provider.as_ref() else {
+        return mapped;
+    };
+    let manager = provider.token_manager();
+    for candidate in PREFERRED_CHECK_MODELS {
+        if manager.has_ready_credentials_for_model(candidate, key.group.as_deref()) {
+            return candidate.to_owned();
+        }
+    }
+    for candidate in PREFERRED_CHECK_MODELS {
+        if manager.supports_model_in_pool(candidate, key.group.as_deref()) {
+            return candidate.to_owned();
+        }
+    }
+    mapped
+}
+
 async fn check(
     state: &AppState,
     key: &KeyContext,
@@ -286,7 +323,8 @@ async fn check(
             "Identity checks are busy; retry later",
         )
     })?;
-    let model = super::converter::map_model(model).unwrap_or_else(|| model.to_owned());
+    let requested_model = model;
+    let model = choose_check_model(state, key, requested_model);
     let mut request: MessagesRequest = serde_json::from_value(json!({
         "model":model,"max_tokens":1024,"stream":false,"system":instruction,
         "messages":[{"role":"user","content":format!("identity-guard/{stage}-v1\n{input}")}],
@@ -300,7 +338,13 @@ async fn check(
             "Invalid identity check schema",
         )
     })?;
-    tracing::debug!(stage, key_id = key.key_id, "running bounded identity check");
+    tracing::debug!(
+        stage,
+        key_id = key.key_id,
+        check_model = %model,
+        requested_model = %requested_model,
+        "running bounded identity check"
+    );
     let result = tokio::time::timeout(CHECK_TIMEOUT, async {
         let response = handlers::post_messages_inner(state.clone(), key.clone(), request).await;
         if !response.status().is_success() {

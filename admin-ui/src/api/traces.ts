@@ -84,6 +84,19 @@ export interface ObservedRefusal {
   redactedMediaCount?: number | null
 }
 
+export interface FallbackRefusalDiagnostics {
+  credentialId?: number | null
+  endpoint?: string | null
+  upstreamStatus?: number | null
+  upstreamModel?: string | null
+  detail?: string | null
+  upstreamThinking?: string | null
+  upstreamThinkingTruncated?: boolean
+  upstreamText?: string | null
+  upstreamTextTruncated?: boolean
+  upstreamRawEvent?: unknown
+}
+
 export interface RefusalDiagnostics {
   upstreamModel?: string | null
   upstreamThinking?: string | null
@@ -93,6 +106,7 @@ export interface RefusalDiagnostics {
   upstreamRawEvent?: unknown
   redactedMediaCount?: number | null
   storedRequestBytes?: number | null
+  fallbackRefusal?: FallbackRefusalDiagnostics | null
 }
 
 export interface ObservationSummary {

@@ -356,9 +356,6 @@ impl RequestTracer {
             return;
         };
         let mut captured = capture.lock();
-        if captured.is_some() {
-            return;
-        }
         let attempts = self.attempts.lock();
         let last = attempts.last();
         let detail = crate::kiro::model::events::MetadataEvent::format_refusal_detail(info);
@@ -392,6 +389,31 @@ impl RequestTracer {
             );
             (Some(bounded), snapshot.text_truncated || cut)
         };
+        if let Some(existing) = captured.as_mut() {
+            if existing.summary.trace_id == self.trace_id
+                && existing.diagnostics.fallback_refusal.is_none()
+            {
+                existing.diagnostics.fallback_refusal = Some(
+                    crate::admin::observations::FallbackRefusalDiagnostics {
+                        credential_id: last
+                            .map(|attempt| attempt.credential_id)
+                            .or(Some(credential_id)),
+                        endpoint: last.map(|attempt| attempt.endpoint.clone()),
+                        upstream_status: last.and_then(|attempt| attempt.http_status),
+                        upstream_model,
+                        detail: Some(
+                            crate::admin::trace_db::truncate_snippet(&detail).unwrap_or_default(),
+                        ),
+                        upstream_thinking: thinking_opt,
+                        upstream_thinking_truncated: thinking_truncated,
+                        upstream_text: text_opt,
+                        upstream_text_truncated: text_truncated,
+                        upstream_raw_event: snapshot.raw_event.cloned(),
+                    },
+                );
+            }
+            return;
+        }
         *captured = Some(super::observation::CapturedRefusal {
             summary: crate::admin::observations::ObservedRefusal {
                 trace_id: self.trace_id.clone(),
@@ -413,6 +435,7 @@ impl RequestTracer {
                 upstream_raw_event: snapshot.raw_event.cloned(),
                 redacted_media_count: None,
                 stored_request_bytes: None,
+                fallback_refusal: None,
             },
         });
     }
@@ -433,6 +456,27 @@ impl RequestTracer {
             return;
         };
         if captured.summary.trace_id != self.trace_id {
+            return;
+        }
+        if let Some(fb) = captured.diagnostics.fallback_refusal.as_mut() {
+            let prev_thinking_len = fb.upstream_thinking.as_ref().map_or(0, String::len);
+            if thinking.len() > prev_thinking_len {
+                let (bounded, cut) = super::observation::truncate_utf8_prefix(
+                    thinking,
+                    crate::admin::observations::REFUSAL_DIAGNOSTIC_TEXT_LIMIT,
+                );
+                fb.upstream_thinking = Some(bounded);
+                fb.upstream_thinking_truncated = thinking_truncated || cut;
+            }
+            let prev_text_len = fb.upstream_text.as_ref().map_or(0, String::len);
+            if text.len() > prev_text_len {
+                let (bounded, cut) = super::observation::truncate_utf8_prefix(
+                    text,
+                    crate::admin::observations::REFUSAL_DIAGNOSTIC_TEXT_LIMIT,
+                );
+                fb.upstream_text = Some(bounded);
+                fb.upstream_text_truncated = text_truncated || cut;
+            }
             return;
         }
         let prev_thinking_len = captured
@@ -1339,6 +1383,24 @@ enum RefusalFallbackResolution {
     },
 }
 
+/// 待回退模型成功完成响应后再写入的会话粘性绑定（若回退仍拒答或中断则不绑定）。
+struct PendingStickyFallback {
+    manager: crate::model::refusal_fallback::RefusalFallbackManager,
+    conversation_id: String,
+    original_model: String,
+    target_model: String,
+}
+
+impl PendingStickyFallback {
+    fn bind(self) {
+        self.manager.bind_sticky_session(
+            &self.conversation_id,
+            &self.original_model,
+            &self.target_model,
+        );
+    }
+}
+
 /// 持有原始请求的回退计划（按移动语义接管 `MessagesRequest`，正常路径零克隆）。
 struct RefusalFallbackPlan {
     manager: crate::model::refusal_fallback::RefusalFallbackManager,
@@ -2083,11 +2145,14 @@ fn create_sse_stream(
                                             {
                                                 Ok(fb_call) => {
                                                     decoder.finish_cost(true).await;
-                                                    plan.manager.record_session_fallback(
-                                                        &plan.conversation_id,
-                                                        &plan.original_model,
-                                                        &plan.target_model,
-                                                    );
+                                                    plan.manager.record_fallback_triggered();
+                                                    settlement.pending_sticky_fallback =
+                                                        Some(PendingStickyFallback {
+                                                            manager: plan.manager,
+                                                            conversation_id: plan.conversation_id,
+                                                            original_model: plan.original_model,
+                                                            target_model: plan.target_model.clone(),
+                                                        });
                                                     settlement.credential_id = fb_call.credential_id;
                                                     settlement._in_flight = fb_call._in_flight;
                                                     settlement.credit_guard_base = ctx.credits;
@@ -2097,6 +2162,11 @@ fn create_sse_stream(
                                                     settlement.tracer.record_refusal_fallback(
                                                         &plan.target_model,
                                                         refusal_text,
+                                                    );
+                                                    settlement.tracer.set_upstream_model(
+                                                        super::converter::map_model(&plan.target_model)
+                                                            .as_deref()
+                                                            .unwrap_or(&plan.target_model),
                                                     );
                                                     settlement.tracer.set_upstream_effort(
                                                         prepared.upstream_thinking,
@@ -2189,6 +2259,12 @@ fn create_sse_stream(
                                     None,
                                 );
                             } else {
+                                if !ctx.is_refused()
+                                    && let Some(sticky) =
+                                        settlement.pending_sticky_fallback.take()
+                                {
+                                    sticky.bind();
+                                }
                                 settlement.finish("success", "success", None, None, None);
                             }
                             let bytes: Vec<Result<Bytes, Infallible>> = final_events
@@ -2230,6 +2306,8 @@ struct StreamSettlement {
     credit_guard_base: f64,
     /// 结构化输出模式下的事件缓冲；None 表示按原样实时转发。
     structured: Option<StructuredCollector>,
+    /// 拒答回退触发后的待提交会话粘性：仅在回退流非拒答正常结束时绑定。
+    pending_sticky_fallback: Option<PendingStickyFallback>,
     /// 在途请求守卫：随流处理上下文存活，流结束 / 中断后自动递减并发计数
     _in_flight: Option<std::sync::Arc<crate::kiro::token_manager::InFlightGuard>>,
 }
@@ -2305,6 +2383,7 @@ impl StreamSettlement {
             credit_guard,
             credit_guard_base: 0.0,
             structured: None,
+            pending_sticky_fallback: None,
             _in_flight: in_flight,
         }
     }
@@ -2695,6 +2774,7 @@ async fn execute_non_stream_request_inner(
     let mut current_tool_name_map = initial_tool_name_map;
     let mut current_invoke_tool_schemas = initial_invoke_tool_schemas;
     let mut accumulated_credits: f64 = 0.0;
+    let mut pending_sticky_fallback: Option<PendingStickyFallback> = None;
 
     loop {
         let request_body = current_body.as_str();
@@ -2732,6 +2812,7 @@ async fn execute_non_stream_request_inner(
         let mut received_data = false;
 
         let mut text_content = String::new();
+        let mut refusal_text_content = String::new();
         let mut native_thinking = String::new();
         let mut native_thinking_signature: Option<String> = None;
         let mut native_redacted_thinking: Vec<String> = Vec::new();
@@ -2807,7 +2888,16 @@ async fn execute_non_stream_request_inner(
                         }
                         match event {
                             Event::AssistantResponse(resp) => {
-                                text_content.push_str(&resp.content);
+                                if resp.is_refusal && text_content.trim().is_empty() {
+                                    refusal_text_content.push_str(&resp.content);
+                                } else {
+                                    if !refusal_text_content.is_empty() {
+                                        text_content.push_str(&std::mem::take(
+                                            &mut refusal_text_content,
+                                        ));
+                                    }
+                                    text_content.push_str(&resp.content);
+                                }
                             }
                             Event::ReasoningContent(reasoning) => {
                                 if let Some(text) = reasoning.text
@@ -2856,6 +2946,14 @@ async fn execute_non_stream_request_inner(
                                 }
                                 if let Some(info) = metadata.content_filter_refusal_info() {
                                     if refusal_info.is_none() {
+                                        let diag_text_owned;
+                                        let diag_text = if refusal_text_content.is_empty() {
+                                            text_content.as_str()
+                                        } else {
+                                            diag_text_owned =
+                                                format!("{text_content}{refusal_text_content}");
+                                            diag_text_owned.as_str()
+                                        };
                                         tracer.record_upstream_refusal(
                                             &provider,
                                             credential_id,
@@ -2864,7 +2962,7 @@ async fn execute_non_stream_request_inner(
                                                 raw_event: metadata.raw_payload.as_ref(),
                                                 thinking: &native_thinking,
                                                 thinking_truncated: false,
-                                                text: &text_content,
+                                                text: diag_text,
                                                 text_truncated: false,
                                                 upstream_model: None,
                                             },
@@ -2951,11 +3049,19 @@ async fn execute_non_stream_request_inner(
         decoder.finish_cost(true).await;
         let refused = refusal_info.is_some();
         if refused {
-            tracer.refresh_upstream_refusal_output(&native_thinking, false, &text_content, false);
+            let diag_text_owned;
+            let diag_text = if refusal_text_content.is_empty() {
+                text_content.as_str()
+            } else {
+                diag_text_owned = format!("{text_content}{refusal_text_content}");
+                diag_text_owned.as_str()
+            };
+            tracer.refresh_upstream_refusal_output(&native_thinking, false, diag_text, false);
         }
 
         // 非流式路径尚未向客户端发送任何字节：若命中允许回退的 CONTENT_FILTERED 且未产出可见正文/工具，
-        // 自动切换目标模型重跑一次。
+        // 自动切换目标模型重跑一次（上游显式 `response.refusal.*` 文案保存在 `refusal_text_content`，
+        // 不阻塞回退；若未触发回退或回退仍拒答，下面再拼回 `text_content` 透传给客户端）。
         if refused && text_content.trim().is_empty() && !has_tool_use {
             let category = refusal_info
                 .as_ref()
@@ -2976,12 +3082,19 @@ async fn execute_non_stream_request_inner(
                                 refusal = %refusal_text,
                                 "非流式请求命中内容过滤拒答，自动回退至目标模型重试"
                             );
-                            plan.manager.record_session_fallback(
-                                &plan.conversation_id,
-                                &plan.original_model,
-                                &plan.target_model,
-                            );
+                            plan.manager.record_fallback_triggered();
+                            pending_sticky_fallback = Some(PendingStickyFallback {
+                                manager: plan.manager,
+                                conversation_id: plan.conversation_id,
+                                original_model: plan.original_model,
+                                target_model: plan.target_model.clone(),
+                            });
                             tracer.record_refusal_fallback(&plan.target_model, refusal_text);
+                            tracer.set_upstream_model(
+                                super::converter::map_model(&plan.target_model)
+                                    .as_deref()
+                                    .unwrap_or(&plan.target_model),
+                            );
                             tracer.set_upstream_effort(prepared.upstream_thinking);
                             accumulated_credits = credits;
                             current_body = prepared.request_body;
@@ -3000,6 +3113,10 @@ async fn execute_non_stream_request_inner(
                     }
                 }
             }
+        }
+
+        if !refusal_text_content.is_empty() {
+            text_content.push_str(&refusal_text_content);
         }
 
         if refused {
@@ -3191,6 +3308,11 @@ async fn execute_non_stream_request_inner(
         } else {
             "success"
         };
+        if !refused && validation_error.is_none()
+            && let Some(sticky) = pending_sticky_fallback.take()
+        {
+            sticky.bind();
+        }
         // 构建 Anthropic 响应
         let mut usage_json = json!({
             "input_tokens": final_input_tokens,

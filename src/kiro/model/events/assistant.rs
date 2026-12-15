@@ -278,6 +278,14 @@ pub struct AssistantResponseEvent {
     #[serde(default)]
     pub content: String,
 
+    /// 该片段是否来自上游协议显式标记的拒答事件（例如 CreateResponse 的
+    /// `response.refusal.delta` / `response.refusal.done`）。
+    ///
+    /// 在尚未输出正常可见正文前，网关暂存这类拒答文案而不立即吐出，从而保留
+    /// `CONTENT_FILTERED` 拒答自动回退窗口；若未触发回退或回退仍拒答，则正常透传给客户端。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", rename = "kiroRefusal")]
+    pub is_refusal: bool,
+
     /// 捕获其他未使用的字段，确保反序列化兼容性
     #[serde(flatten)]
     #[serde(skip_serializing)]
@@ -295,6 +303,7 @@ impl Default for AssistantResponseEvent {
     fn default() -> Self {
         Self {
             content: String::new(),
+            is_refusal: false,
             extra: serde_json::Value::Null,
         }
     }

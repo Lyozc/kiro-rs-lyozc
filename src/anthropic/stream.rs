@@ -1692,6 +1692,9 @@ pub struct StreamContext {
     refusal_info: Option<crate::kiro::model::events::Refusal>,
     /// 是否已向客户端吐出任何可见正文或 tool_use（仅思考或 0 输出时为 false，允许无缝拒答回退）
     emitted_visible_output: bool,
+    /// 暂存来自上游显式拒答事件（如 CreateResponse `response.refusal.*`）的文案：
+    /// 尚未吐出正常正文时先缓冲，给拒答自动回退留出窗口；若不回退或回退后仍拒答，在流末补发给客户端。
+    pending_refusal_text: String,
     /// 是否采集上游拒答诊断文本（含隐藏/被抑制的 thinking 与原始可见正文）
     capture_refusal_diagnostics: bool,
     diag_thinking: String,
@@ -1800,6 +1803,7 @@ impl StreamContext {
             returned_thinking_chars: 0,
             refusal_info: None,
             emitted_visible_output: false,
+            pending_refusal_text: String::new(),
             capture_refusal_diagnostics: false,
             diag_thinking: String::new(),
             diag_thinking_truncated: false,
@@ -1971,6 +1975,7 @@ impl StreamContext {
         self.returned_thinking_mode = None;
         self.returned_thinking_chars = 0;
         self.refusal_info = None;
+        self.pending_refusal_text.clear();
         self.thinking_text_emitted = false;
         self.visible_output_emitted = false;
         self.no_visible_output = false;
@@ -2100,7 +2105,18 @@ impl StreamContext {
                         &resp.content,
                     );
                 }
-                self.process_assistant_response(&resp.content)
+                if resp.is_refusal && !self.emitted_visible_output {
+                    self.pending_refusal_text.push_str(&resp.content);
+                    Vec::new()
+                } else if !self.pending_refusal_text.is_empty() {
+                    let mut events = Vec::new();
+                    let pending = std::mem::take(&mut self.pending_refusal_text);
+                    events.extend(self.process_assistant_response(&pending));
+                    events.extend(self.process_assistant_response(&resp.content));
+                    events
+                } else {
+                    self.process_assistant_response(&resp.content)
+                }
             }
             Event::ToolUse(tool_use) => self.process_tool_use(tool_use),
             Event::ReasoningContent(reasoning) => self.process_reasoning_content(reasoning),
@@ -3036,6 +3052,13 @@ impl StreamContext {
         // 其余作为正文放出。
         let sniffed = self.invoke_sniffer.finish(&self.invoke_tool_schemas);
         events.extend(self.emit_sniffed(sniffed));
+
+        // 若未触发拒答自动回退（或回退模型再次拒答），把暂存的上游显式拒答文案补发给客户端，
+        // 保证不吞掉上游说明。
+        if !self.pending_refusal_text.is_empty() {
+            let refusal_text = std::mem::take(&mut self.pending_refusal_text);
+            events.extend(self.emit_text_delta_raw(&refusal_text));
+        }
 
         // 收尾检查工具调用累积器：无参工具（0 字节滞留）在此还原为 `{}` 并正常发出；
         // 累积了非空内容却从未 stop=true 的才是上游中途截断，记为错误。

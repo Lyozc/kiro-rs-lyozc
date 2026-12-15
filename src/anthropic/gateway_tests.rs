@@ -115,6 +115,11 @@ enum Mode {
     RefusalFallbackBio,
     /// `claude-opus-5.5` 已输出可见正文后才拒答（流式不可回退）。
     RefusalFallbackAfterText,
+    /// 模拟 CreateResponse：`claude-opus-5.5` 发出 `kiroRefusal=true` 模板文案 + `CONTENT_FILTERED`，
+    /// 回退到 `claude-opus-4.8` 后正常作答。
+    RefusalFallbackCreateResponse,
+    /// 模拟双边拒答：`claude-opus-5.5` 与回退目标 `claude-opus-4.8` 均发出 `kiroRefusal=true` + `CONTENT_FILTERED`。
+    RefusalFallbackBothRefused,
     /// 上游按给定片段依次返回 assistantResponseEvent，随后 metadataEvent（用量 13/17）。
     Reply(&'static [&'static str]),
     ReplyWithCredits(&'static [&'static str]),
@@ -577,6 +582,10 @@ async fn fixture(mode: Mode) -> Fixture {
 }
 
 async fn fixture_with_config(mode: Mode, config: Config) -> Fixture {
+    fixture_with_credentials(mode, config, 1).await
+}
+
+async fn fixture_with_credentials(mode: Mode, config: Config, cred_count: usize) -> Fixture {
     let calls = Arc::new(AtomicUsize::new(0));
     let connections = Arc::new(Mutex::new(HashSet::new()));
     let close_headers = Arc::new(AtomicUsize::new(0));
@@ -651,13 +660,45 @@ async fn fixture_with_config(mode: Mode, config: Config) -> Fixture {
                 bytes.extend_from_slice(&frame("metadataEvent", json!({"tokenUsage":{"uncachedInputTokens":13,"outputTokens":17,"cacheReadInputTokens":3,"cacheWriteInputTokens":2}})));
                 return Response::new(Body::from(bytes));
             }
-            if matches!(mode, Mode::RefusalFallbackCyber | Mode::RefusalFallbackBio | Mode::RefusalFallbackAfterText) {
+            if matches!(
+                mode,
+                Mode::RefusalFallbackCyber
+                    | Mode::RefusalFallbackBio
+                    | Mode::RefusalFallbackAfterText
+                    | Mode::RefusalFallbackCreateResponse
+                    | Mode::RefusalFallbackBothRefused
+            ) {
                 let model_id = request
                     .pointer("/conversationState/currentMessage/userInputMessage/modelId")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 let mut bytes = Vec::new();
-                if model_id == "claude-opus-4.8" {
+                if matches!(mode, Mode::RefusalFallbackBothRefused) {
+                    let refusal_msg = if model_id == "claude-opus-4.8" {
+                        "Fallback 4.8 also cannot continue this conversation."
+                    } else {
+                        "The selected model cannot continue this conversation."
+                    };
+                    for part in [
+                        frame(
+                            "assistantResponseEvent",
+                            json!({"content": refusal_msg, "kiroRefusal": true}),
+                        ),
+                        frame(
+                            "metadataEvent",
+                            json!({
+                                "stopReason": "CONTENT_FILTERED",
+                                "createResponseDiagnostic": {
+                                    "eventType": "response.incomplete",
+                                    "model": model_id,
+                                    "incomplete_details": {"reason": "content_filter"}
+                                }
+                            }),
+                        ),
+                    ] {
+                        bytes.extend_from_slice(&part);
+                    }
+                } else if model_id == "claude-opus-4.8" {
                     for part in [
                         frame("reasoningContentEvent", json!({"text":"Thinking on 4.8..."})),
                         frame("assistantResponseEvent", json!({"content":"Fallback answer from 4.8"})),
@@ -667,6 +708,30 @@ async fn fixture_with_config(mode: Mode, config: Config) -> Fixture {
                         })),
                         frame("meteringEvent", json!({"unit":"credit","unitPlural":"credits","usage":0.15})),
                     ] { bytes.extend_from_slice(&part); }
+                } else if matches!(mode, Mode::RefusalFallbackCreateResponse) {
+                    for part in [
+                        frame("reasoningContentEvent", json!({"text":"Thinking on 5.5..."})),
+                        frame(
+                            "assistantResponseEvent",
+                            json!({
+                                "content": "The selected model cannot continue this conversation.",
+                                "kiroRefusal": true
+                            }),
+                        ),
+                        frame(
+                            "metadataEvent",
+                            json!({
+                                "stopReason": "CONTENT_FILTERED",
+                                "createResponseDiagnostic": {
+                                    "eventType": "response.incomplete",
+                                    "model": model_id,
+                                    "incomplete_details": {"reason": "content_filter"}
+                                }
+                            }),
+                        ),
+                    ] {
+                        bytes.extend_from_slice(&part);
+                    }
                 } else if matches!(mode, Mode::RefusalFallbackBio) {
                     for part in [
                         frame("reasoningContentEvent", json!({"text":"Thinking..."})),
@@ -971,8 +1036,17 @@ async fn fixture_with_config(mode: Mode, config: Config) -> Fixture {
         .await
         .unwrap();
     });
-    let creds: KiroCredentials = serde_json::from_value(json!({"id": 1, "kiroApiKey": "fixture-only", "machineId": "0000000000000000000000000000000000000000000000000000000000000000"})).unwrap();
-    let manager = Arc::new(MultiTokenManager::new(config, vec![creds], None, None, false).unwrap());
+    let creds: Vec<KiroCredentials> = (1..=cred_count.max(1))
+        .map(|idx| {
+            serde_json::from_value(json!({
+                "id": idx,
+                "kiroApiKey": format!("fixture-only-{idx}"),
+                "machineId": format!("{idx:064x}")
+            }))
+            .unwrap()
+        })
+        .collect();
+    let manager = Arc::new(MultiTokenManager::new(config, creds, None, None, false).unwrap());
     let endpoints = HashMap::from([(
         "fixture".to_owned(),
         Arc::new(LocalEndpoint(url)) as Arc<dyn KiroEndpoint>,
@@ -5096,6 +5170,260 @@ async fn gateway_refusal_fallback_skips_after_visible_text() {
     assert_eq!(delta["delta"]["stop_details"]["category"], "cyber", "{delta}");
     assert_eq!(f.calls.load(Ordering::Relaxed), 1, "已输出可见正文后不可回退");
     assert_eq!(mgr.stats().fallback_triggered, 0);
+}
+
+#[tokio::test]
+async fn gateway_refusal_fallback_triggers_on_create_response_refusal_text() {
+    use crate::model::refusal_fallback::{RefusalFallbackConfig, RefusalFallbackManager};
+
+    for streaming in [true, false] {
+        let f = fixture(Mode::RefusalFallbackCreateResponse).await;
+        let mgr = RefusalFallbackManager::new(RefusalFallbackConfig {
+            enabled: true,
+            session_ttl_secs: 900,
+            ..Default::default()
+        });
+        let state = f.state.clone().with_refusal_fallback(Some(mgr.clone()));
+        let resp = post_messages(
+            axum::extract::State(state),
+            Extension(key()),
+            Json(
+                serde_json::from_value(json!({
+                    "model": "claude-opus-5-5",
+                    "max_tokens": 512,
+                    "stream": streaming,
+                    "thinking": { "type": "adaptive" },
+                    "metadata": { "user_id": "user_0000000000000000000000000000000000000000000000000000000000000000_account__session_22222222-3333-4444-5555-666666666666" },
+                    "messages": [{ "role": "user", "content": "implement NVR discovery" }]
+                }))
+                .unwrap(),
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "streaming={streaming}");
+        let raw = body_string(resp).await;
+        assert!(
+            !raw.contains("The selected model cannot continue"),
+            "回退成功时不得把上游拒答模板文案泄露给客户端 (streaming={streaming}): {raw}"
+        );
+        if streaming {
+            let events = parse_sse(&raw);
+            assert!(
+                sse_text(&events).contains("Fallback answer from 4.8"),
+                "{events:?}"
+            );
+            let delta = events
+                .iter()
+                .find(|(ev, _)| ev == "message_delta")
+                .map(|(_, d)| d)
+                .unwrap();
+            assert_eq!(delta["delta"]["stop_reason"], "end_turn", "{delta}");
+        } else {
+            let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(body["stop_reason"], "end_turn", "{body}");
+            let texts: String = body["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|b| b.get("text").and_then(|v| v.as_str()))
+                .collect();
+            assert!(texts.contains("Fallback answer from 4.8"), "{body}");
+        }
+        assert_eq!(f.calls.load(Ordering::Relaxed), 2, "streaming={streaming}");
+        assert_eq!(mgr.stats().fallback_triggered, 1, "streaming={streaming}");
+        assert_eq!(
+            mgr.stats().active_sessions, 1,
+            "回退成功后应写入会话粘性 (streaming={streaming})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn gateway_refusal_fallback_both_refused_cools_both_creds_without_sticky_and_records_dual_diagnostics()
+{
+    use crate::model::refusal_fallback::{RefusalFallbackConfig, RefusalFallbackManager};
+
+    for streaming in [true, false] {
+        let mut cfg = Config::default();
+        cfg.refusal_cooldown_secs = 60;
+        let f = fixture_with_credentials(Mode::RefusalFallbackBothRefused, cfg, 2).await;
+        let mgr = RefusalFallbackManager::new(RefusalFallbackConfig {
+            enabled: true,
+            session_ttl_secs: 900,
+            ..Default::default()
+        });
+        let state = f.state.clone().with_refusal_fallback(Some(mgr.clone()));
+        let capture: super::observation::RefusalCapture = Default::default();
+        let mut req_key = key();
+        req_key.refusal_capture = Some(capture.clone());
+
+        let resp = post_messages(
+            axum::extract::State(state),
+            Extension(req_key),
+            Json(
+                serde_json::from_value(json!({
+                    "model": "claude-opus-5-5",
+                    "max_tokens": 512,
+                    "stream": streaming,
+                    "metadata": { "user_id": "user_0000000000000000000000000000000000000000000000000000000000000000_account__session_33333333-4444-5555-6666-777777777777" },
+                    "messages": [{ "role": "user", "content": "dual refusal test" }]
+                }))
+                .unwrap(),
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "streaming={streaming}");
+        let raw = body_string(resp).await;
+        if streaming {
+            let events = parse_sse(&raw);
+            assert!(
+                sse_text(&events).contains("Fallback 4.8 also cannot continue"),
+                "回退也拒答时必须把拒答说明补发给客户端: {events:?}"
+            );
+            let delta = events
+                .iter()
+                .find(|(ev, _)| ev == "message_delta")
+                .map(|(_, d)| d)
+                .unwrap();
+            assert_eq!(delta["delta"]["stop_reason"], "refusal", "{delta}");
+        } else {
+            let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(body["stop_reason"], "refusal", "{body}");
+            let texts: String = body["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|b| b.get("text").and_then(|v| v.as_str()))
+                .collect();
+            assert!(
+                texts.contains("Fallback 4.8 also cannot continue"),
+                "非流式回退也拒答时必须返回拒答说明: {body}"
+            );
+        }
+
+        assert_eq!(
+            f.calls.load(Ordering::Relaxed),
+            2,
+            "主模型与回退模型各试 1 次后必须停止 (streaming={streaming})"
+        );
+        assert_eq!(mgr.stats().fallback_triggered, 1, "streaming={streaming}");
+        assert_eq!(
+            mgr.stats().active_sessions,
+            0,
+            "回退模型仍拒答时不应绑定会话粘性 (streaming={streaming})"
+        );
+
+        let entries = f
+            .state
+            .kiro_provider
+            .as_ref()
+            .unwrap()
+            .token_manager()
+            .snapshot()
+            .entries;
+        assert_eq!(entries.len(), 2);
+        assert!(
+            entries
+                .iter()
+                .all(|e| e.refusal_cooldown_remaining_secs.is_some()),
+            "跨凭据分摊：主模型和回退模型命中的两个凭据均应进入拒答冷却 (streaming={streaming}): {entries:?}"
+        );
+
+        let captured = capture
+            .lock()
+            .clone()
+            .expect("refusal capture should be populated");
+        assert_eq!(
+            captured.diagnostics.upstream_model.as_deref(),
+            Some("claude-opus-5.5")
+        );
+        let fb = captured
+            .diagnostics
+            .fallback_refusal
+            .expect("secondary fallback refusal diagnostics must be recorded");
+        assert_eq!(fb.upstream_model.as_deref(), Some("claude-opus-4.8"));
+        assert!(
+            fb.upstream_text
+                .as_deref()
+                .is_some_and(|t| t.contains("Fallback 4.8 also cannot continue")),
+            "{fb:?}"
+        );
+        assert_ne!(
+            captured.summary.credential_id, fb.credential_id,
+            "回退应切换到另一凭据"
+        );
+    }
+}
+
+#[tokio::test]
+async fn gateway_identity_guard_uses_safer_4x_model_for_internal_checks() {
+    let mut f = fixture(Mode::Normal(Duration::ZERO)).await;
+    enable_semantic_identity(&mut f);
+    let resp = compatibility_request(
+        f.state.clone(),
+        false,
+        json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 512,
+            "stream": false,
+            "messages": [{"role": "user", "content": "implement NVR camera discovery"}]
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bodies = f.bodies.lock();
+    assert_eq!(bodies.len(), 2, "classify + generation");
+    assert_eq!(
+        bodies[0]["conversationState"]["currentMessage"]["userInputMessage"]["modelId"],
+        "claude-sonnet-4.6",
+        "内部身份分类子请求应使用更宽松的 4.x 模型而非 claude-opus-5.5"
+    );
+    assert_eq!(
+        bodies[1]["conversationState"]["currentMessage"]["userInputMessage"]["modelId"],
+        "claude-opus-5.5",
+        "实际生成请求必须保留客户端请求的 claude-opus-5.5"
+    );
+    drop(bodies);
+
+    // 当池中凭据不支持 claude-sonnet-4.6/4.5/haiku-4.5、仅支持 claude-opus-4.8 与 5.5 时，自动顺延到 claude-opus-4.8
+    let mut f2 = fixture(Mode::Normal(Duration::ZERO)).await;
+    enable_semantic_identity(&mut f2);
+    let manager = f2.state.kiro_provider.as_ref().unwrap().token_manager();
+    manager.set_test_models_fetcher(Arc::new(|_| {
+        Box::pin(async {
+            Ok(serde_json::from_value(json!({
+                "models": [
+                    {"modelId": "claude-opus-4.8"},
+                    {"modelId": "claude-opus-5.5"}
+                ]
+            }))
+            .unwrap())
+        })
+    }));
+    manager.get_available_models_for(1).await.unwrap();
+    let resp2 = compatibility_request(
+        f2.state.clone(),
+        false,
+        json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 512,
+            "stream": false,
+            "messages": [{"role": "user", "content": "implement NVR camera discovery"}]
+        }),
+    )
+    .await;
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let bodies2 = f2.bodies.lock();
+    assert_eq!(bodies2.len(), 2);
+    assert_eq!(
+        bodies2[0]["conversationState"]["currentMessage"]["userInputMessage"]["modelId"],
+        "claude-opus-4.8",
+        "4.6/4.5 不可用时应顺延到下一个支持的非 5 系模型"
+    );
+    assert_eq!(
+        bodies2[1]["conversationState"]["currentMessage"]["userInputMessage"]["modelId"],
+        "claude-opus-5.5"
+    );
 }
 
 #[tokio::test]
